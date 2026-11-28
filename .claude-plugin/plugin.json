@@ -1,0 +1,9 @@
+{
+  "name": "usage-forecast",
+  "version": "0.3.0",
+  "description": "Records the account's rate-limit usage over time and forecasts where the current reset window will end from earlier windows.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Local mod"
+  }
+}
