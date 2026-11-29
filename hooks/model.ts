@@ -667,17 +667,21 @@ export function buildCone(
   return { n: b.n, xs, mean: b.mean.map(clamp), lo: b.lo.map(clamp), hi: b.hi.map(clamp) }
 }
 
-// First x where the (unclamped) values reach 100, linear between steps, only
-// before the end.
-function hitX(xs: readonly number[], vs: readonly number[]): number | undefined {
-  const lim = 100 - 1e-9
+// First x where the (unclamped) values reach `level`, linear between steps,
+// only before the end (undefined when the level is first met at the end).
+export function hitX(
+  xs: readonly number[],
+  vs: readonly number[],
+  level: number = 100,
+): number | undefined {
+  const lim = level - 1e-9
   if (vs.length === 0) return undefined
   if (vs[0]! >= lim) return xs[0]
   for (let i = 1; i < xs.length; i++) {
     if (vs[i]! >= lim) {
       const v0 = vs[i - 1]!
       const v1 = vs[i]!
-      const f = Math.min(1, (100 - v0) / (v1 - v0))
+      const f = Math.min(1, (level - v0) / (v1 - v0))
       const x = xs[i - 1]! + f * (xs[i]! - xs[i - 1]!)
       return x < xs[xs.length - 1]! ? x : undefined
     }
@@ -1024,7 +1028,9 @@ export type PaneFacts = {
   empty?: string
 }
 
-export function paneFacts(a: Analysis): PaneFacts {
+// `warnAt`: the percentage the Warning row is shown at (default 100).
+export function paneFacts(a: Analysis, opts: { warnAt?: number } = {}): PaneFacts {
+  const warnAt = opts.warnAt ?? 100
   const label = a.kind === 'five_hour' ? '5-hour' : '7-day'
   const earlier = a.previous.slice(0, PANE_EARLIER).map(p => ({
     date: fmtDate(p.endedAt ?? p.w.resets),
@@ -1062,7 +1068,10 @@ export function paneFacts(a: Analysis): PaneFacts {
   const end = c ? c.mean.length - 1 : -1
   let hit = false
   if (c && end >= 0) {
-    hit = c.hit.mean !== undefined || c.mean[end]! >= 100
+    hit =
+      warnAt >= 100
+        ? c.hit.mean !== undefined || c.mean[end]! >= 100
+        : c.mean[end]! >= warnAt - 1e-9
     const src = c.n > 0 ? `recent + ${c.n} windows` : 'recent usage'
     const hm = c.hit.mean
     rows.push(
@@ -1093,12 +1102,29 @@ export function paneFacts(a: Analysis): PaneFacts {
   const rf = resetSummary(a)
   if (rf) rows.push({ label: 'Reset', value: rf.value, note: rf.note })
   if (hit) {
-    rows.push({
-      label: 'Warning',
-      value: 'Limit hit before reset',
-      note: c ? resetHint(c, a.current.resets.length > 0) : undefined,
-      warn: true,
-    })
+    // The limit itself is still said as such; the level only adds the earlier warning.
+    if (warnAt >= 100 || !c || c.hit.mean !== undefined || c.mean[end]! >= 100) {
+      rows.push({
+        label: 'Warning',
+        value: 'Limit hit before reset',
+        note: c ? resetHint(c, a.current.resets.length > 0) : undefined,
+        warn: true,
+      })
+    } else {
+      const wx = hitX(c.xs, c.mean, warnAt)
+      const lvl = `${r1(warnAt)}%`
+      rows.push({
+        label: 'Warning',
+        value: `Over ${lvl} before reset`,
+        note:
+          wx === undefined
+            ? `about ${lvl} at reset`
+            : wx <= a.current.elapsed
+              ? `${lvl} reached`
+              : `about ${lvl} in ${fmtDuration(wx - a.current.elapsed)}`,
+        warn: true,
+      })
+    }
   }
   return {
     label,

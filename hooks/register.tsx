@@ -4,17 +4,12 @@ import type { Register } from 'claude-code'
 import type { UsageForecastKind } from '../types'
 import { chartSvg, H, W } from './chart'
 import { analyze, groupWindows, paneFacts, resetSummary } from './model'
+import { readSettings } from './settings'
 import { loadAll, recordSamples } from './store'
 
 const PANE = 'usage-forecast'
 const TITLE = 'Usage'
 
-// Change the tag when what is stored changes: it declines an earlier shape.
-const kindAtom = atom(
-  { plugin: 'usage-forecast', key: 'kind' } as const,
-  'five_hour' as UsageForecastKind,
-  { shape: 'kind-1' },
-)
 const revAtom = atom({ plugin: 'usage-forecast', key: 'rev' } as const, 0, {
   shape: 'rev-1',
 })
@@ -27,7 +22,16 @@ const KINDS: { kind: UsageForecastKind; label: string }[] = [
 // Names this session's keys in the store; made once per load.
 const SID = Math.random().toString(36).slice(2, 10)
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  const settings = readSettings(options)
+  // Change the tag when what is stored changes: it declines an earlier shape.
+  // Built here so the first window follows the setting; a pick made in the
+  // session still wins, as state outlasts a reload.
+  const kindAtom = atom(
+    { plugin: 'usage-forecast', key: 'kind' } as const,
+    settings.defaultWindow as UsageForecastKind,
+    { shape: 'kind-1' },
+  )
   on('session.start', async ($, e, next) => {
     try {
       await $.command.register({
@@ -65,6 +69,29 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // The footer's Usage button, beside the engine's mode labels. Options are
+  // fixed per activation, so with the setting off no hook is registered.
+  if (settings.showButton) {
+    on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
+      const { Box, Button } = $.ui.resolve(e)
+      const base = await next(e)
+      return (
+        <Box>
+          {base}
+          <Button
+            key="usage"
+            onPress={() => {
+              // A refusal is not worth a message.
+              $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+            }}
+          >
+            Usage
+          </Button>
+        </Box>
+      )
+    })
+  }
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui
@@ -74,7 +101,7 @@ export const register: Register = on => {
     const stored = await loadAll($)
     const analysis = analyze(groupWindows(stored, kind), kind, now)
     const hasAny = stored.length > 0
-    const facts = hasAny && analysis ? paneFacts(analysis) : undefined
+    const facts = hasAny && analysis ? paneFacts(analysis, { warnAt: settings.warnAt }) : undefined
     const predicted = facts?.rows.find(r => r.label === 'Prediction')?.value
     const predictionAlt = predicted ? ` Prediction: ${predicted}.` : ''
     const rs = analysis ? resetSummary(analysis) : undefined
@@ -83,7 +110,7 @@ export const register: Register = on => {
         ? ` A usage reset at ${rs.date} gave back ${Math.round(rs.back * 10) / 10} points, marked by a dashed vertical line.`
         : ` ${rs.count} usage resets, the latest at ${rs.date}, gave back ${Math.round(rs.back * 10) / 10} points in all, marked by dashed vertical lines.`
       : ''
-    const source = analysis ? chartSvg(analysis) : undefined
+    const source = analysis ? chartSvg(analysis, { cone: settings.showPrediction, earlier: settings.showEarlier }) : undefined
     // The terminal's table names Svg but draws none of it.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
 
@@ -114,7 +141,7 @@ export const register: Register = on => {
         {analysis && source && Svg && (analysis.current || analysis.previous.length > 0) && (
           <Svg
             source={source}
-            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window against previous windows${analysis.cone ? ', with a shaded prediction band from recent usage to the reset.' : '.'}${predictionAlt}${resetAlt}`}
+            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window${settings.showEarlier ? ' against previous windows' : ''}${analysis.cone && settings.showPrediction ? ', with a shaded prediction band from recent usage to the reset.' : '.'}${predictionAlt}${resetAlt}`}
             width={W}
             height={H}
           />
@@ -152,7 +179,7 @@ export const register: Register = on => {
             ))}
           </Box>
         )}
-        {facts && (
+        {facts && settings.showEarlier && (
           <Box flexDirection="column">
             <Text weight="semibold">Earlier windows</Text>
             {facts.earlier.length === 0 ? (
@@ -171,6 +198,9 @@ export const register: Register = on => {
             )}
           </Box>
         )}
+        <Text dimColor size="caption">
+          Settings: /config, usage-forecast
+        </Text>
       </Box>
     )
   })
