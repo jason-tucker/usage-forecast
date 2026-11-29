@@ -4,8 +4,11 @@
   "description": "Records the account's rate-limit usage over time and forecasts where the current reset window will end from recent usage and earlier windows.",
   "types": "./types/index.d.ts",
   "author": {
-    "name": "Local mod"
+    "name": "Jason Tucker"
   },
+  "license": "MIT",
+  "homepage": "https://github.com/jason-tucker/usage-forecast",
+  "repository": "https://github.com/jason-tucker/usage-forecast",
   "userConfig": {
     "showButton": {
       "type": "boolean",
