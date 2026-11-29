@@ -6,6 +6,7 @@ import {
   HOUR,
   analyze,
   buildCone,
+  fmtDate,
   consumption,
   currentPct,
   forecast,
@@ -1354,4 +1355,89 @@ test('a cached start reading is only kept as the first of a running window', asy
   await recordSamples($, lim(9, RESET_A - 5 * HOUR), now + 3000, 'sc', { cached: true }) // an ended window: skipped
   const all = await loadAll($)
   expect(all.flatMap(w => w.s.map(x => x.pct)).sort((a, b) => a - b)).toEqual([12, 13])
+})
+
+// Jason's live window at 2.72 d: level 47, usage 31 + 47 = 78, one reset (31 pts
+// back at 1.95 d). The window before it stood at 1 at 2.72 d, without a reset.
+test('a reset in the window: Linear and Pace count usage, not the meter', () => {
+  const a = jasonAnalysis()
+  expect(a.current!.pct).toBe(47)
+  expect(near(a.current!.used, 78)).toBe(true)
+  expect(a.current!.resets.length).toBe(1)
+  expect(near(a.current!.resets[0]!.x, 1.95 * DAY)).toBe(true)
+  expect(a.current!.resets[0]!.before).toBe(31)
+  // 47 + 78 / 2.72 d x 4.28 d = 169.735 (the meter alone said 47 x 7 / 2.72 = 121)
+  expect(a.projected).toBe(169.7)
+  expect(statLines(a).join('\n')).toMatch(/Linear projection: >100% at reset/)
+  expect(paneFacts(a).rows.find(r => r.label === 'Linear')?.value).toBe('>100% at reset')
+  // usage 78 against 1: +77 (the meter said 47 - 1 = +46)
+  expect(a.paceDelta).toBe(77)
+  expect(paneFacts(a).rows.find(r => r.label === 'Pace')?.value).toBe('+77 pts')
+  expect(projection(47, 2.72 * DAY, 7 * DAY)).toBe(121)
+  expect(projection(30, 1 * DAY, 7 * DAY, 30)).toBe(210)
+  expect(projection(10, 1 * DAY, 7 * DAY, 40)).toBe(250)
+})
+
+test('the Reset row says when it was used, what it gave back and the usage', () => {
+  const a = jasonAnalysis()
+  const when = fmtDate(RESET_B + 100 * DAY - 7 * DAY + 1.95 * DAY)
+  const f = paneFacts(a)
+  const row = f.rows.find(r => r.label === 'Reset')!
+  expect(row.value).toBe(`used ${when}`)
+  expect(row.value).toMatch(/^used [A-Z][a-z]{2} \d{1,2} \d\d:\d\d$/)
+  expect(row.note).toBe('31 pts back - 78 pts used this window')
+  expect(row.warn).toBe(undefined)
+  expect(statLines(a).join('\n')).toContain(`Reset: used ${when}, 31 pts back - 78 pts used this window.`)
+  // no reset in the window: no row
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const plain = analyze(
+    groupWindows([stored('five_hour', RESET_B, [[start + HOUR, 10], [start + 2 * HOUR, 20]])], 'five_hour'),
+    'five_hour',
+    start + 2 * HOUR,
+  )!
+  expect(plain.current!.resets).toEqual([])
+  expect(paneFacts(plain).rows.some(r => r.label === 'Reset')).toBe(false)
+  expect(statLines(plain).join('\n')).not.toMatch(/Reset:/)
+})
+
+test('an earlier window ends at its level, not at a stale last reading', () => {
+  const len = 5 * HOUR
+  const prevStart = RESET_A - len
+  const a = analyze(
+    groupWindows(
+      [
+        stored('five_hour', RESET_A, [
+          [prevStart + HOUR, 50],
+          [prevStart + 2 * HOUR, 94],
+          [prevStart + 2 * HOUR + 60_000, 82], // a stale cached copy, last
+        ]),
+        stored('five_hour', RESET_B, [[RESET_B - len + HOUR, 10]]),
+      ],
+      'five_hour',
+    ),
+    'five_hour',
+    RESET_B - len + HOUR,
+  )!
+  expect(a.previous[0]?.peak).toBe(94)
+  expect(a.previous[0]?.final).toBe(94)
+  expect(statLines(a).join('\n')).toMatch(/last seen at 94%, peak 94%/)
+})
+
+test('the reset hint shows only when the limit is predicted before the reset', () => {
+  // Jason's window: 100% in 1d 2h at 48 pts/day, so a reset would give ~2d 2h
+  const hit = paneFacts(jasonAnalysis()).rows.find(r => r.label === 'Warning')!
+  expect(hit.value).toBe('Limit hit before reset')
+  expect(hit.warn).toBe(true)
+  expect(hit.note).toBe('if you have a reset, using it at the limit refills 100 pts: ~2d 2h at this rate')
+  expect(statLines(jasonAnalysis()).join('\n')).toMatch(
+    /Warning: if you have a reset, using it at the limit refills 100 pts: ~2d 2h at this rate\./,
+  )
+  // 16 pts/h to 80% at reset: no Warning, no hint
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const pts = Array.from({ length: 8 }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 4 * (i + 1)] as [number, number])
+  const ok = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
+  expect(paneFacts(ok).rows.some(r => r.label === 'Warning')).toBe(false)
+  expect(statLines(ok).join('\n')).not.toMatch(/if you have a reset/)
 })
