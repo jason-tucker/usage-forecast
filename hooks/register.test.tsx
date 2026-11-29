@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { MAX_SOURCE, chartSvg, thin } from './chart'
+import { H, MAX_SOURCE, W, chartSvg, labelBox, thin, type Box } from './chart'
 import {
   DAY,
   HOUR,
@@ -780,6 +780,12 @@ test('the pane lays out header, rows and the earlier list', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      const svg = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
+      expect(svg?.props?.alt).toMatch(/recent usage/)
+      expect(svg?.props?.alt).toMatch(/previous windows, with a shaded/)
+      expect(svg?.props?.alt).not.toMatch(/ {2}|, \./)
+    }
     expect(await ui.find({ type: 'Text', text: /^20%$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Prediction$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Pace$/ })).toBeDefined()
@@ -1122,6 +1128,8 @@ test('at 100% the prediction says the limit is reached', () => {
   const text = statLines(a).join('\n')
   expect(text).toMatch(/Prediction: the limit is already reached, from recent usage\./)
   expect(text).not.toMatch(/in about 0m/)
+  expect(chartSvg(a)).not.toMatch(/in ~0m/)
+  expect(chartSvg(a)).toMatch(/>limit reached</)
   const f = paneFacts(a)
   expect(f.rows.find(r => r.label === 'Prediction')?.value).toBe('limit reached')
   expect(f.rows.some(r => r.warn)).toBe(true)
@@ -1136,4 +1144,152 @@ test('the warning follows the same hit as the prediction text', () => {
   expect(b.cone!.hit.mean).toBe(undefined)
   expect(paneFacts(b).rows.some(r => r.warn)).toBe(false)
   expect(statLines(b).join('\n')).not.toMatch(/limit would be hit/)
+})
+
+test('chart: Jason reconstruction draws the cone, edges, hit marker and legend', () => {
+  const svg = chartSvg(jasonAnalysis())!
+  expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/) // band
+  expect(svg.match(/<path[^>]*stroke-opacity="0.3" stroke-width="1"/g)?.length).toBe(2) // edges
+  expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/) // dashed centre
+  expect(svg).toMatch(/<circle[^>]*r="3" fill="#2f81f7"/) // hit marker
+  expect(svg).toMatch(/>100% in ~1d 2h</)
+  expect(svg).toMatch(/<rect[^>]*fill-opacity="0.13"/) // legend swatch
+  expect(svg).toMatch(/>prediction</)
+  expect(svg.length).toBeLessThanOrEqual(MAX_SOURCE)
+})
+
+// Chart labels, read back from the markup: text boxes, the hit marker, the
+// last-window dot and the band's y-range over an x-span (from the band path).
+function chartLabels(svg: string) {
+  const labels = [...svg.matchAll(/<text x="([\d.-]+)" y="([\d.-]+)" text-anchor="(start|end)"[^>]*>([^<]*)<\/text>/g)]
+    .map(m => ({ x: Number(m[1]), y: Number(m[2]), anchor: m[3] as 'start' | 'end', text: m[4]! }))
+  const hit = labels.find(l => /^100% in|^limit reached$/.test(l.text))
+  const last = labels.find(l => l.text.startsWith('last window last seen'))
+  const circle = (fill: string) => {
+    const m = svg.match(new RegExp(`<circle cx="([\\d.]+)" cy="([\\d.]+)" r="3" fill="${fill}"/>`))
+    return m ? { x: Number(m[1]), y: Number(m[2]) } : undefined
+  }
+  const d = svg.match(/<path d="M([^"]*)Z" fill="#2f81f7" fill-opacity="0.13"/)?.[1]
+  const pts = d ? d.split('L').map(s => s.split(' ').map(Number) as [number, number]) : []
+  const n = pts.length / 2
+  const top = pts.slice(0, n)
+  const bottom = pts.slice(n).reverse()
+  const yAt = (edge: [number, number][], x: number) => {
+    for (let i = 1; i < edge.length; i++) {
+      const [xa, ya] = edge[i - 1]!
+      const [xb, yb] = edge[i]!
+      if (x >= xa && x <= xb) return xb > xa ? ya + ((x - xa) / (xb - xa)) * (yb - ya) : ya
+    }
+    return undefined
+  }
+  // y-range of the band over [x0, x1], sampled every pixel
+  const band = (x0: number, x1: number) => {
+    let lo = Infinity
+    let hi = -Infinity
+    for (let x = x0; ; x = Math.min(x + 1, x1)) {
+      const t = yAt(top, x)
+      const b = yAt(bottom, x)
+      if (t !== undefined && b !== undefined) {
+        lo = Math.min(lo, t)
+        hi = Math.max(hi, b)
+      }
+      if (x >= x1) break
+    }
+    return lo <= hi ? { y0: lo, y1: hi } : undefined
+  }
+  return { hit, last, marker: circle('#2f81f7'), dot: circle('#9aa0a8'), band }
+}
+
+function checkLabels(svg: string) {
+  const { hit, last, marker, band } = chartLabels(svg)
+  const boxes = [hit, last].filter(l => l !== undefined).map(labelBox)
+  for (const b of boxes) {
+    expect(b.x0 >= 38 && b.x1 <= W && b.y0 >= 0 && b.y1 <= H).toBe(true)
+  }
+  if (boxes.length === 2) {
+    const [p, q] = boxes as [Box, Box]
+    expect(p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1).toBe(false)
+  }
+  if (hit) {
+    // beside its marker, within about 20 px of the 100% line
+    expect(Math.abs(hit.y - marker!.y) <= 20).toBe(true)
+    expect(near(Math.abs(hit.x - marker!.x), 6, 0.11)).toBe(true)
+  }
+  if (last) {
+    const b = labelBox(last)
+    const r = band(b.x0, b.x1)
+    expect(r !== undefined && b.y0 < r.y1 && r.y0 < b.y1).toBe(false)
+  }
+  return { hit, last }
+}
+
+test('chart labels: a late hit sits by its marker and the last-window label clears the band', () => {
+  const len = 7 * DAY
+  const cur = RESET_B + 100 * DAY
+  const at = (r: number, list: [number, number][]) =>
+    stored('seven_day', r, list.map(([d, p]) => [r - len + d * DAY, p] as [number, number]))
+  const mk = (prev: [number, number][][], now: [number, number][], nowD: number) =>
+    analyze(
+      groupWindows([...prev.map((p, i) => at(cur - (prev.length - i) * len, p)), at(cur, now)], 'seven_day'),
+      'seven_day',
+      cur - len + nowD * DAY,
+    )!
+  // earlier windows end near 90; the current one reaches 100 late in the window
+  const late = mk(
+    [[[0, 0], [3.5, 45], [6.9, 90]], [[0, 0], [3.5, 44], [6.9, 89]], [[0, 0], [3.5, 46], [6.9, 91]]],
+    [[0, 0], [1, 17], [2, 34], [3, 50.4]],
+    3,
+  )
+  expect(late.cone!.hit.mean! > 6 * DAY).toBe(true)
+  const s = checkLabels(chartSvg(late)!)
+  expect(s.hit?.text).toMatch(/^100% in ~/)
+  expect(s.last).toBeDefined()
+  // Jason's window: hit mid-window, the last-window label well away from it
+  const j = checkLabels(chartSvg(jasonAnalysis())!)
+  expect(j.hit?.text).toBe('100% in ~1d 2h')
+  expect(j.last).toBeDefined()
+  // at 100%: "limit reached" by the marker too
+  const full = mk([[[0, 0], [3.5, 40], [6.9, 80]], [[0, 0], [3.5, 45], [6.9, 85]]], [[0, 0], [2, 50], [4, 90], [4.5, 100]], 4.5)
+  expect(checkLabels(chartSvg(full)!).hit?.text).toBe('limit reached')
+})
+
+test('chart labels: the last-window label moves off a band that covers its dot', () => {
+  const len = 5 * HOUR
+  const curStart = RESET_B - len
+  const sw: StoredWindow[] = [20, 25, 30].map((f, i) => {
+    const r = RESET_A - (3 - i) * len
+    return stored('five_hour', r, [[r - len + 0.5 * HOUR, 10], [r - len + 3 * HOUR, f]])
+  })
+  sw.push(stored('five_hour', RESET_B, [[curStart + 0.5 * HOUR, 10], [curStart + HOUR, 12]]))
+  const a = analyze(groupWindows(sw, 'five_hour'), 'five_hour', curStart + HOUR)!
+  const svg = chartSvg(a)!
+  const { last, dot, band } = chartLabels(svg)
+  // the band covers the spot just above the dot, where the label used to go
+  const above = labelBox({ ...last!, y: dot!.y - 6 })
+  const r = band(above.x0, above.x1)!
+  expect(above.y0 < r.y1 && r.y0 < above.y1).toBe(true)
+  checkLabels(svg)
+  // still near its dot
+  expect(Math.abs(last!.y - dot!.y) <= 30).toBe(true)
+})
+
+test('chart: no hit draws the cone without a marker; a one-x cone draws no line', () => {
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const pts = Array.from({ length: 8 }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 4 * (i + 1)] as [number, number])
+  const a = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
+  const svg = chartSvg(a)!
+  expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/)
+  expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/)
+  expect(svg).toMatch(/>prediction</)
+  expect(svg).not.toMatch(/100% in ~/)
+  expect(svg).not.toMatch(/stroke-dasharray="1 3"/)
+  // exactly one dashed path: the centre, and no straight-line fallback
+  expect(svg.match(/<path[^>]*stroke-dasharray/g)?.length).toBe(1)
+  // a cone with a single x (nothing left to predict) draws no band, line or legend
+  const one = { ...a, cone: { ...a.cone!, xs: [a.cone!.xs[0]!], mean: [1], lo: [1], hi: [1], hit: {} } }
+  const s = chartSvg(one)!
+  expect(s).not.toMatch(/<path[^>]*stroke-dasharray/)
+  expect(s).not.toMatch(/fill-opacity="0.13"/)
+  expect(s).not.toMatch(/>prediction</)
 })
