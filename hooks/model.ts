@@ -38,12 +38,17 @@ export type StoredWindow = {
   // resetsAt, epoch ms rounded to the minute.
   resets: number
   s: Sample[]
+  // Times (epoch ms) of readings that dropped to ~0 from a higher reading of
+  // this same key: a usage reset. Absent in data written before markers.
+  r?: number[]
 }
 
 export type Window = {
   kind: string
   resets: number
   samples: Sample[]
+  // Reset marker times of every key of the window: earliest of each cluster.
+  resetMarks?: number[]
 }
 
 export type RateLimitLike = {
@@ -107,6 +112,15 @@ export function parseKey(
   const m = /^w:([^:]+):(\d+):(.+)$/.exec(key)
   if (!m) return undefined
   return { kind: m[1]!, resets: Number(m[2]), sid: m[3]! }
+}
+
+// Most reset markers kept per key (the newest).
+export const MAX_RESETS_PER_KEY = 20
+
+// Sorted union of marker lists, at most MAX_RESETS_PER_KEY (the newest kept).
+export function unionMarks(lists: readonly (readonly number[] | undefined)[]): number[] {
+  const all = [...new Set(lists.flatMap(l => l ?? []))].sort((a, b) => a - b)
+  return all.slice(-MAX_RESETS_PER_KEY)
 }
 
 // Shrinks a time-sorted list to at most `max` samples while keeping the
@@ -180,20 +194,34 @@ export function groupWindows(
   // Resets within the tolerance of one another are one window, named by the
   // latest of them, so keys written before a fix still merge.
   const anchor = resetAnchors(mine.map(w => w.resets))
-  const by = new Map<number, Sample[][]>()
+  const by = new Map<number, { lists: Sample[][]; marks: number[][] }>()
   for (const w of mine) {
     const a = anchor.get(w.resets) ?? w.resets
-    const lists = by.get(a) ?? []
-    lists.push(w.s)
-    by.set(a, lists)
+    const g = by.get(a) ?? { lists: [], marks: [] }
+    g.lists.push(w.s)
+    if (w.r) g.marks.push(w.r)
+    by.set(a, g)
   }
+  const len = WINDOW_MS[kind]
   return [...by.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([resets, lists]) => ({
-      kind,
-      resets,
-      samples: mergeSamples(lists),
-    }))
+    .map(([resets, { lists, marks }]) => {
+      const win: Window = { kind, resets, samples: mergeSamples(lists) }
+      const rm = clusterMarks(unionMarks(marks), staleMs(len ?? 0))
+      if (rm.length > 0) win.resetMarks = rm
+      return win
+    })
+}
+
+// One reset seen by several sessions leaves a marker in each: markers within
+// `gap` of the earliest of a cluster are the same reset.
+function clusterMarks(sorted: readonly number[], gap: number): number[] {
+  const out: number[] = []
+  for (const t of sorted) {
+    const prev = out[out.length - 1]
+    if (prev === undefined || t - prev > gap) out.push(t)
+  }
+  return out
 }
 
 // Keys to delete so only the newest `keep` used windows of each kind remain.
@@ -257,9 +285,37 @@ export type Analysis = {
   kind: string
   lenMs: number
   // The window that has not reset yet, the newest, or undefined.
-  current: { w: Window; points: Point[]; elapsed: number; pct: number } | undefined
+  current:
+    | {
+        w: Window
+        points: Point[]
+        elapsed: number
+        // The level: the usage the meter stands at.
+        pct: number
+        // Usage consumed since the window start, resets inside it included.
+        used: number
+        // Resets found inside the window.
+        resets: Reset[]
+        // The readings with stale cached ones left out and the level held: the
+        // line the chart draws, ending at `pct`.
+        clean: Point[]
+      }
+    | undefined
   // Earlier windows, newest first.
-  previous: { w: Window; points: Point[]; final: number; peak: number }[]
+  previous: {
+    w: Window
+    points: Point[]
+    // The same, cleaned: its line ends at `final`.
+    clean: Point[]
+    final: number
+    peak: number
+    marks: number[]
+    // Epoch ms the window really ended, when that was before its reset time
+    // (the next window opened early, after a usage reset); else undefined.
+    endedAt?: number
+  }[]
+  // Epoch ms of the newest reading of the kind, or undefined with none.
+  lastReading: number | undefined
   msToReset: number | undefined
   // Current minus the newest earlier window at the same elapsed time.
   paceDelta: number | undefined
@@ -325,7 +381,15 @@ export const RECOVER_FRACTION = 0.1
 
 // Readings this close to one another may include a stale cached value.
 function staleMs(lenMs: number): number {
-  return Math.min(30 * 60_000, 0.05 * lenMs)
+  return lenMs > 0 ? Math.min(30 * 60_000, 0.05 * lenMs) : 30 * 60_000
+}
+
+// A window's reset markers as elapsed ms since its start, like pointsOf.
+export function marksOf(w: Window): number[] {
+  const len = WINDOW_MS[w.kind]
+  if (len === undefined) return []
+  const start = w.resets - len
+  return (w.resetMarks ?? []).map(t => Math.min(len, Math.max(0, t - start)))
 }
 
 // What the readings after a drop at i settle at: the lowest reading above
@@ -372,20 +436,33 @@ function staleDrop(points: readonly Point[], i: number, L: number, W: number, R:
   return false
 }
 
-type Walk = { out: Point[]; level: number }
+// A reset inside a window: when it was read (elapsed ms) and the level it gave back.
+export type Reset = { x: number; before: number }
 
-function walk(points: readonly Point[], lenMs: number): Walk {
+type Walk = { out: Point[]; level: number; resets: Reset[]; levels: Point[] }
+
+// `marks` are the elapsed times (ms) a session recorded a reset at: the first
+// low reading at or after one (within W) is a reset, whatever follows it.
+function walk(points: readonly Point[], lenMs: number, marks: readonly number[] = []): Walk {
   const W = staleMs(lenMs)
   const R = RECOVER_FRACTION * lenMs
   const n = points.length
   const isReset: boolean[] = []
   const stale: boolean[] = []
+  const marked = new Set<number>()
+  for (const m of marks) {
+    const i = points.findIndex(q => q.x >= m)
+    const q = points[i]
+    if (q && q.x - m <= W && q.pct <= EARLY_ZERO_PCT) marked.add(i)
+  }
   let last: number | undefined // the latest reading that is not a stale low
   for (let i = 0; i < n; i++) {
     const p = points[i]!
     isReset.push(false)
     stale.push(false)
-    if (p.pct <= EARLY_ZERO_PCT && last !== undefined) {
+    if (marked.has(i) && last !== undefined) {
+      isReset[i] = true
+    } else if (p.pct <= EARLY_ZERO_PCT && last !== undefined) {
       // The readings just before it: within STALE_MS, or with none there,
       // those within STALE_MS up to the last one before it.
       let lo = Infinity
@@ -411,6 +488,8 @@ function walk(points: readonly Point[], lenMs: number): Walk {
   let top = 0
   let peak: number | undefined // the highest level before the latest reset
   let c = 0
+  const resets: Reset[] = []
+  const levels: Point[] = []
   for (let i = 0; i < n; i++) {
     const p = points[i]!
     if (stale[i]) {
@@ -428,6 +507,7 @@ function walk(points: readonly Point[], lenMs: number): Walk {
     }
     if (isReset[i]) {
       peak = Math.max(peak ?? 0, top)
+      resets.push({ x: p.x, before: top })
       top = v
       c += v
     } else {
@@ -444,21 +524,49 @@ function walk(points: readonly Point[], lenMs: number): Walk {
       }
     }
     out.push({ x: p.x, pct: c })
+    levels.push({ x: p.x, pct: top })
   }
-  return { out, level: top }
+  return { out, level: top, resets, levels }
 }
 
 // Cumulative usage consumed since the window start, as (elapsed, points).
 // Handles resets inside a window (the pct falls back to ~0; usage counted
 // before it stays) and stale cached readings (low or high readings among real
 // ones). Starts at the (0, 0) anchor.
-export function consumption(points: readonly Point[], lenMs: number): Point[] {
-  return walk(points, lenMs).out
+export function consumption(
+  points: readonly Point[],
+  lenMs: number,
+  marks: readonly number[] = [],
+): Point[] {
+  return walk(points, lenMs, marks).out
 }
 
 // The current usage, stale readings left out: the level the readings stand at.
-export function currentPct(points: readonly Point[], lenMs: number): number {
-  return walk(points, lenMs).level
+export function currentPct(
+  points: readonly Point[],
+  lenMs: number,
+  marks: readonly number[] = [],
+): number {
+  return walk(points, lenMs, marks).level
+}
+
+// The resets inside a window's readings, oldest first.
+export function resetsIn(
+  points: readonly Point[],
+  lenMs: number,
+  marks: readonly number[] = [],
+): Reset[] {
+  return walk(points, lenMs, marks).resets
+}
+
+// The readings as the chart draws them: stale cached ones left out, the level
+// held between readings, falling at a reset. Its last value is currentPct.
+export function levelSeries(
+  points: readonly Point[],
+  lenMs: number,
+  marks: readonly number[] = [],
+): Point[] {
+  return walk(points, lenMs, marks).levels
 }
 
 // Rates of consumption over the last base/4, base and 3*base (each clipped to
@@ -507,7 +615,7 @@ function gridXs(elapsed: number, lenMs: number, steps: number): number[] {
 function historyBand(
   pct: number,
   elapsed: number,
-  earlier: readonly { points: readonly Point[]; peak: number }[],
+  earlier: readonly { points: readonly Point[]; peak: number; marks?: readonly number[] }[],
   xs: readonly number[],
   lenMs: number,
 ): Band | undefined {
@@ -524,7 +632,7 @@ function historyBand(
       continue
     }
     // Usage consumed, so a reset inside that window does not predict a fall.
-    const cons = consumption(p.points, lenMs)
+    const cons = consumption(p.points, lenMs, p.marks)
     base.push({ points: cons, now: valueAt(cons, elapsed) ?? 0 })
   }
   if (base.length < MIN_CONE_WINDOWS) return undefined
@@ -548,7 +656,7 @@ export function buildCone(
   pct: number,
   elapsed: number,
   lenMs: number,
-  earlier: readonly { points: readonly Point[]; peak: number }[],
+  earlier: readonly { points: readonly Point[]; peak: number; marks?: readonly number[] }[],
   steps: number = CONE_STEPS,
 ): HistoryCone | undefined {
   if (elapsed < minProjectMs(lenMs)) return undefined
@@ -586,11 +694,12 @@ export function forecast(
   lenMs: number,
   kind: string,
   points: readonly Point[],
-  earlier: readonly { points: readonly Point[]; peak: number }[],
+  earlier: readonly { points: readonly Point[]; peak: number; marks?: readonly number[] }[],
   steps: number = CONE_STEPS,
+  marks: readonly number[] = [],
 ): Cone | undefined {
   if (elapsed < minProjectMs(lenMs)) return undefined
-  const rate = recentRates(consumption(points, lenMs), elapsed, kind)
+  const rate = recentRates(consumption(points, lenMs, marks), elapsed, kind)
   if (!rate) return undefined
   const rem = lenMs - elapsed
   // The exact x of each 100% crossing of the recent lines, so the corner is exact.
@@ -645,13 +754,16 @@ export function fmtLinear(n: number): string {
   return n > 100 ? '>100%' : fmtPct(n)
 }
 
+// The level now plus the usage rate so far carried over the time left. `used`
+// is the usage consumed since the window start; it exceeds `pct` after a reset.
 export function projection(
   pct: number,
   elapsed: number,
   lenMs: number,
+  used: number = pct,
 ): number | undefined {
   if (elapsed < minProjectMs(lenMs)) return undefined
-  return Math.round(((pct * lenMs) / elapsed) * 10) / 10
+  return Math.round((pct + (used / elapsed) * (lenMs - elapsed)) * 10) / 10
 }
 
 export function analyze(
@@ -667,11 +779,30 @@ export function analyze(
   const earlier = sorted.filter(w => w !== curW).reverse()
   const previous = earlier.flatMap(w => {
     const points = pointsOf(w)
+    const marks = marksOf(w)
     const pcts = points.map(p => p.pct)
     const peak = pcts.reduce((a, b) => Math.max(a, b), 0)
     // An unused (0%) window is not an earlier window.
     if (peak <= 0) return []
-    return [{ w, points, final: points[points.length - 1]?.pct ?? 0, peak }]
+    // Where it ended: the level, not a stale last reading.
+    const wk = walk(points, lenMs, marks)
+    // A window the next one opened inside of ended there (a usage reset gave
+    // a new resetsAt), not at its reset time.
+    const next = sorted[sorted.indexOf(w) + 1]?.samples[0]?.t
+    const lastT = w.samples[w.samples.length - 1]!.t
+    const early =
+      next !== undefined && next >= lastT && next > w.resets - lenMs && next < w.resets - 60_000
+    return [
+      {
+        w,
+        points,
+        clean: wk.levels,
+        final: wk.level,
+        peak,
+        marks,
+        ...(early ? { endedAt: next } : {}),
+      },
+    ]
   })
 
   let current: Analysis['current']
@@ -682,16 +813,19 @@ export function analyze(
   let history: HistoryCone | undefined
   if (curW) {
     const points = pointsOf(curW)
+    const marks = marksOf(curW)
     const elapsed = Math.min(lenMs, Math.max(0, now - (curW.resets - lenMs)))
-    const pct = currentPct(points, lenMs)
-    current = { w: curW, points, elapsed, pct }
-    projected = projection(pct, elapsed, lenMs)
+    const { out, level: pct, resets, levels } = walk(points, lenMs, marks)
+    const used = out[out.length - 1]?.pct ?? 0
+    current = { w: curW, points, elapsed, pct, used, resets, clean: levels }
+    projected = projection(pct, elapsed, lenMs, used)
     history = buildCone(pct, elapsed, lenMs, previous)
-    cone = forecast(pct, elapsed, lenMs, kind, points, previous)
+    cone = forecast(pct, elapsed, lenMs, kind, points, previous, CONE_STEPS, marks)
     for (const p of previous) {
-      const v = valueAt(p.points, elapsed)
-      if (v !== undefined) {
-        paceDelta = Math.round((pct - v) * 10) / 10
+      // Usage, not the meter: an earlier reset does not make a window look behind.
+      if (valueAt(p.points, elapsed) !== undefined) {
+        const v = valueAt(consumption(p.points, lenMs, p.marks), elapsed) ?? 0
+        paceDelta = Math.round((used - v) * 10) / 10
         paceAgainst = p.w
         break
       }
@@ -702,6 +836,10 @@ export function analyze(
     lenMs,
     current,
     previous,
+    lastReading: sorted.reduce<number | undefined>(
+      (m, w) => Math.max(m ?? 0, w.samples[w.samples.length - 1]!.t),
+      undefined,
+    ),
     msToReset: curW ? Math.max(0, curW.resets - now) : undefined,
     paceDelta,
     paceAgainst,
@@ -780,16 +918,55 @@ function rateText(r: Rates, kind: string): string {
   return `${r1(r.mid * per)} pts/${unit} (range ${r1(r.lo * per)}-${r1(r.hi * per)})`
 }
 
+// The resets inside the current window: the latest one's date, and what they
+// gave back. Several: the count and the total.
+export function resetSummary(
+  a: Analysis,
+): { count: number; back: number; date: string; value: string; note: string } | undefined {
+  const cur = a.current
+  const r = cur?.resets[cur.resets.length - 1]
+  if (!cur || !r) return undefined
+  const count = cur.resets.length
+  const back = cur.resets.reduce((t, x) => t + x.before, 0)
+  const date = fmtDate(cur.w.resets - a.lenMs + r.x)
+  const used = `${r1(cur.used)} pts used this window`
+  return count === 1
+    ? { count, back, date, value: date, note: `gave back ${r1(back)} pts \u00b7 ${used}` }
+    : {
+        count,
+        back,
+        date,
+        value: `${count} resets, ${r1(back)} pts back`,
+        note: `latest ${date} \u00b7 ${used}`,
+      }
+}
+
+// Said only when the limit is predicted before the window ends. The API does
+// not say whether a usage reset is available, so it is conditional.
+function resetHint(c: Cone, again: boolean): string {
+  const last = c.mean.length - 1
+  const hit = c.hit.mean !== undefined || c.mean[last]! >= 100
+  if (!hit) return ''
+  const per = c.rate.mid > 0 ? `: ~${fmtDuration(100 / c.rate.mid)} at this rate` : ''
+  return `if you have ${again ? 'another' : 'a'} usage reset, using it at the limit refills 100 pts${per}`
+}
+
 // The stats shown under the chart, as plain lines.
 export function statLines(a: Analysis): string[] {
   const out: string[] = []
   const label = a.kind === 'five_hour' ? '5-hour' : '7-day'
   if (!a.current) {
-    out.push(`No ${label} window is active: no sample since the last reset.`)
+    out.push(
+      a.lastReading === undefined
+        ? `No ${label} window is active: no sample since the last reset.`
+        : `No ${label} window is active: no reading since ${fmtDate(a.lastReading)}.`,
+    )
   } else {
     out.push(
       `Current: ${fmtPct(a.current.pct)} used, ${fmtDuration(a.msToReset ?? 0)} until reset (${fmtDate(a.current.w.resets)}).`,
     )
+    const rf = resetSummary(a)
+    if (rf) out.push(`Reset: ${rf.value}, ${rf.note}.`)
     if (a.paceDelta !== undefined && a.paceAgainst) {
       const d = a.paceDelta
       const how = d === 0 ? 'level with' : `${fmtPts(d)} pts vs`
@@ -803,6 +980,8 @@ export function statLines(a: Analysis): string[] {
     const end = c ? c.mean.length - 1 : -1
     if (c && end >= 0) {
       out.push(`Prediction: ${predictionText(c, a.current.elapsed)}`)
+      const hint = resetHint(c, a.current.resets.length > 0)
+      if (hint) out.push(`Warning: limit hit before reset; ${hint}.`)
       out.push(`Recent rate: ${rateText(c.rate, a.kind)}.`)
       if (a.projected !== undefined) {
         out.push(`Linear projection: ${fmtLinear(a.projected)} at reset at this rate.`)
@@ -815,9 +994,9 @@ export function statLines(a: Analysis): string[] {
     out.push('No earlier windows recorded yet.')
   } else {
     for (const p of a.previous.slice(0, CHART_PREVIOUS + 2)) {
-      out.push(
-        `Earlier, reset ${fmtDate(p.w.resets)}: last seen at ${fmtPct(p.final)}, peak ${fmtPct(p.peak)}.`,
-      )
+      const when =
+        p.endedAt !== undefined ? `reset early ${fmtDate(p.endedAt)}` : `reset ${fmtDate(p.w.resets)}`
+      out.push(`Earlier, ${when}: ended at ${fmtPct(p.final)}, peak ${fmtPct(p.peak)}.`)
     }
   }
   return out
@@ -839,7 +1018,8 @@ export type PaneFacts = {
   current?: { pct: string; toReset: string; resetAt: string }
   rows: PaneRow[]
   // Earlier used windows, newest first, at most PANE_EARLIER.
-  earlier: { date: string; final: string; peak: string }[]
+  // `early`: the window ended before its reset time, at `date`.
+  earlier: { date: string; final: string; peak: string; early?: boolean }[]
   // Said when there is nothing live to show.
   empty?: string
 }
@@ -847,12 +1027,21 @@ export type PaneFacts = {
 export function paneFacts(a: Analysis): PaneFacts {
   const label = a.kind === 'five_hour' ? '5-hour' : '7-day'
   const earlier = a.previous.slice(0, PANE_EARLIER).map(p => ({
-    date: fmtDate(p.w.resets),
+    date: fmtDate(p.endedAt ?? p.w.resets),
     final: fmtPct(p.final),
     peak: fmtPct(p.peak),
+    ...(p.endedAt !== undefined ? { early: true } : {}),
   }))
   if (!a.current) {
-    return { label, rows: [], earlier, empty: `No ${label} window active` }
+    return {
+      label,
+      rows: [],
+      earlier,
+      empty:
+        a.lastReading === undefined
+          ? `No ${label} window active`
+          : `No ${label} reading since ${fmtDate(a.lastReading)}`,
+    }
   }
   const rows: PaneRow[] = []
   if (a.paceDelta !== undefined && a.paceAgainst) {
@@ -901,7 +1090,16 @@ export function paneFacts(a: Analysis): PaneFacts {
   } else {
     rows.push({ label: 'Prediction', value: 'too early' })
   }
-  if (hit) rows.push({ label: 'Warning', value: 'Limit hit before reset', warn: true })
+  const rf = resetSummary(a)
+  if (rf) rows.push({ label: 'Reset', value: rf.value, note: rf.note })
+  if (hit) {
+    rows.push({
+      label: 'Warning',
+      value: 'Limit hit before reset',
+      note: c ? resetHint(c, a.current.resets.length > 0) : undefined,
+      warn: true,
+    })
+  }
   return {
     label,
     current: {

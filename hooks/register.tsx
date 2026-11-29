@@ -3,7 +3,7 @@ import type { Register } from 'claude-code'
 
 import type { UsageForecastKind } from '../types'
 import { chartSvg, H, W } from './chart'
-import { analyze, groupWindows, paneFacts } from './model'
+import { analyze, groupWindows, paneFacts, resetSummary } from './model'
 import { loadAll, recordSamples } from './store'
 
 const PANE = 'usage-forecast'
@@ -77,6 +77,12 @@ export const register: Register = on => {
     const facts = hasAny && analysis ? paneFacts(analysis) : undefined
     const predicted = facts?.rows.find(r => r.label === 'Prediction')?.value
     const predictionAlt = predicted ? ` Prediction: ${predicted}.` : ''
+    const rs = analysis ? resetSummary(analysis) : undefined
+    const resetAlt = rs
+      ? rs.count === 1
+        ? ` A usage reset at ${rs.date} gave back ${Math.round(rs.back * 10) / 10} points, marked by a dashed vertical line.`
+        : ` ${rs.count} usage resets, the latest at ${rs.date}, gave back ${Math.round(rs.back * 10) / 10} points in all, marked by dashed vertical lines.`
+      : ''
     const source = analysis ? chartSvg(analysis) : undefined
     // The terminal's table names Svg but draws none of it.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
@@ -108,7 +114,7 @@ export const register: Register = on => {
         {analysis && source && Svg && (analysis.current || analysis.previous.length > 0) && (
           <Svg
             source={source}
-            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window against previous windows${analysis.cone ? ', with a shaded prediction band from recent usage to the reset.' : '.'}${predictionAlt}`}
+            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window against previous windows${analysis.cone ? ', with a shaded prediction band from recent usage to the reset.' : '.'}${predictionAlt}${resetAlt}`}
             width={W}
             height={H}
           />
@@ -158,7 +164,7 @@ export const register: Register = on => {
                 </Text>
                 {facts.earlier.map(e => (
                   <Text key={e.date} mono tabular>
-                    {`${e.date.padEnd(14)}${e.final.padStart(7)}${e.peak.padStart(7)}`}
+                    {`${e.date.padEnd(14)}${e.final.padStart(7)}${e.peak.padStart(7)}${e.early ? '  reset early' : ''}`}
                   </Text>
                 ))}
               </Box>

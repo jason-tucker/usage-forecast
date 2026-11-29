@@ -8,6 +8,9 @@ import {
   keyFor,
   keysToPrune,
   mergeSamples,
+  unionMarks,
+  EARLY_ZERO_PCT,
+  RESET_DROP_PTS,
   snapReset,
   COMPACT_SAMPLES,
   WINDOW_MS,
@@ -15,6 +18,7 @@ import {
   resetAnchors,
   resetMinute,
   type RateLimitLike,
+  type Sample,
   type StoredWindow,
 } from './model'
 
@@ -32,6 +36,13 @@ function isStored(v: unknown): v is StoredWindow {
       x => x && typeof x.t === 'number' && typeof x.pct === 'number',
     )
   )
+}
+
+// Reset markers are optional (data from before them has none). A malformed
+// list counts as absent: the samples beside it stay usable.
+function marksOf(v: StoredWindow): number[] | undefined {
+  const r: unknown = v.r
+  return Array.isArray(r) && r.every(t => typeof t === 'number') ? r : undefined
 }
 
 // One write at a time per module, so two events of this session never
@@ -77,7 +88,22 @@ export function recordSamples(
       }
       const next = appendSample(prior, { t: now, pct: rl.percentUsed })
       if (next === prior && isStored(held)) continue
-      await $.store.set(key, { kind: rl.kind, resets, s: next })
+      // A measured reading that falls to ~0 from a higher one of this same key
+      // is a usage reset (readings of one key come in order, from one session).
+      const lastPct = prior[prior.length - 1]?.pct
+      const reset =
+        !opts.cached &&
+        lastPct !== undefined &&
+        rl.percentUsed <= EARLY_ZERO_PCT &&
+        lastPct >= rl.percentUsed + RESET_DROP_PTS
+      const marks = isStored(held) ? marksOf(held) : undefined
+      const r = reset ? unionMarks([marks, [now]]) : marks
+      await $.store.set(
+        key,
+        r && r.length > 0
+          ? { kind: rl.kind, resets, s: next, r }
+          : { kind: rl.kind, resets, s: next },
+      )
     }
     if (isNew) {
       const items: { key: string; peak: number }[] = []
@@ -133,12 +159,30 @@ export async function compactPast($: Dollar, now: number): Promise<void> {
     if (
       ks.length === 1 &&
       ks[0] === mergedKey &&
-      first.s.length <= COMPACT_SAMPLES
+      first.s.length <= COMPACT_SAMPLES + 2 * (marksOf(first)?.length ?? 0)
     ) {
       continue
     }
-    const s = downsample(mergeSamples(vals.map(v => v.s)), COMPACT_SAMPLES)
-    await $.store.set(mergedKey, { kind: first.kind, resets: anchor, s })
+    const all = mergeSamples(vals.map(v => v.s))
+    const r = unionMarks(vals.map(marksOf))
+    // Downsampling may drop the readings a marker stands for (the low one at
+    // it and the level just before): keep both, so the reset is still found.
+    // Kept by identity: samples of different keys can share a time.
+    const keep = new Set<Sample>(downsample(all, COMPACT_SAMPLES))
+    for (const m of r) {
+      const at = all.findIndex(x => x.t >= m)
+      for (const i of [at - 1, at]) {
+        const x = all[i]
+        if (i >= 0 && x) keep.add(x)
+      }
+    }
+    const s = all.filter(x => keep.has(x))
+    await $.store.set(
+      mergedKey,
+      r.length > 0
+        ? { kind: first.kind, resets: anchor, s, r }
+        : { kind: first.kind, resets: anchor, s },
+    )
     for (const k of ks) if (k !== mergedKey) await $.store.delete(k)
   }
 }
@@ -148,7 +192,10 @@ export async function loadAll($: Dollar): Promise<StoredWindow[]> {
   for (const k of await $.store.keys()) {
     if (!parseKey(k)) continue
     const v = await $.store.get(k)
-    if (isStored(v)) out.push(v)
+    if (!isStored(v)) continue
+    const r = marksOf(v)
+    const { r: _drop, ...rest } = v
+    out.push(r ? { ...rest, r } : rest)
   }
   return out
 }

@@ -142,18 +142,25 @@ export function chartSvg(a: Analysis): string | undefined {
     `<text x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle" fill="${GRID}">time since window start</text>`,
   )
 
+  // Elapsed ms a previous window ended at: its end, or the window's length.
+  const endOf = (p: Analysis['previous'][number]) =>
+    p.endedAt === undefined ? lenMs : Math.min(lenMs, Math.max(0, p.endedAt - (p.w.resets - lenMs)))
   // Previous windows, oldest drawn first so the newest sits above, fading with age.
   const prev = a.previous.slice(0, CHART_PREVIOUS)
   for (let i = prev.length - 1; i >= 0; i--) {
     const p = prev[i]!
     const opacity = 0.7 - i * 0.14
-    parts.push(
-      `<path d="${stepPath(p.points, lenMs, lenMs, px, py)}" fill="none" stroke="${PREV}" stroke-opacity="${num(opacity)}" stroke-width="1.5" stroke-linejoin="round"/>`,
-    )
+    // From the cleaned readings, held to where the window really ended, so the
+    // line meets the dot at `final`.
+    if (p.clean.length > 0) {
+      parts.push(
+        `<path d="${stepPath(p.clean, lenMs, endOf(p), px, py)}" fill="none" stroke="${PREV}" stroke-opacity="${num(opacity)}" stroke-width="1.5" stroke-linejoin="round"/>`,
+      )
+    }
   }
   const newest = prev[0]
   if (newest && newest.points.length > 0) {
-    parts.push(`<circle cx="${num(px(lenMs))}" cy="${num(py(newest.final))}" r="3" fill="${PREV}"/>`)
+    parts.push(`<circle cx="${num(px(endOf(newest)))}" cy="${num(py(newest.final))}" r="3" fill="${PREV}"/>`)
   }
   const plot: Box = { x0: L, x1: W - R, y0: T, y1: H - B }
   const labels: Label[] = []
@@ -210,12 +217,30 @@ export function chartSvg(a: Analysis): string | undefined {
       )
     }
   }
+  // Usage resets in this window: a dashed vertical marker and a short label,
+  // clear of the other labels (hard) and the band (if it can be).
+  if (cur) {
+    const taken = () => labels.map(labelBox).map(o => ({ x0: o.x0 - 2, x1: o.x1 + 2, y0: o.y0 - 2, y1: o.y1 + 2 }))
+    for (const r of cur.resets) {
+      const rx = px(Math.min(lenMs, Math.max(0, r.x)))
+      parts.push(
+        `<line x1="${num(rx)}" x2="${num(rx)}" y1="${T}" y2="${H - B}" stroke="${CURRENT}" stroke-opacity="0.5" stroke-dasharray="4 3"/>`,
+      )
+      const others = taken()
+      const ys = [T + 11, H - B - 6, T + 36, H - B - 30, T + 70, (T + H - B) / 2]
+      const cands = ys.flatMap(y => [
+        { l: { x: rx + 4, y, anchor: 'start', text: 'reset' } as Label, area: plot },
+        { l: { x: rx - 4, y, anchor: 'end', text: 'reset' } as Label, area: plot },
+      ])
+      labels.push(pick(cands, b => others.some(o => overlaps(b, o)), bandClash))
+    }
+  }
   // Last window's final value: above or below its dot, else just past the
   // nearest obstacle (band or hit label), the nearest clear spot first.
   if (newest && newest.points.length > 0) {
     const y = py(newest.final)
-    const x = px(lenMs) - 6
-    const text = `last window last seen ${fmtPct(newest.final)}`
+    const x = px(endOf(newest)) - 6
+    const text = `last window ended at ${fmtPct(newest.final)}`
     // other labels, with a 2 px gap kept around them
     const others = labels.map(labelBox).map(o => ({ x0: o.x0 - 2, x1: o.x1 + 2, y0: o.y0 - 2, y1: o.y1 + 2 }))
     const span = labelBox({ x, y, anchor: 'end', text })
@@ -234,9 +259,12 @@ export function chartSvg(a: Analysis): string | undefined {
     )
   }
   if (cur && cur.points.length > 0) {
-    parts.push(
-      `<path d="${stepPath(cur.points, lenMs, cur.elapsed, px, py)}" fill="none" stroke="${CURRENT}" stroke-width="3" stroke-linejoin="round"/>`,
-    )
+    // Stale cached readings left out: the line ends at the level (cur.pct).
+    if (cur.clean.length > 0) {
+      parts.push(
+        `<path d="${stepPath(cur.clean, lenMs, cur.elapsed, px, py)}" fill="none" stroke="${CURRENT}" stroke-width="3" stroke-linejoin="round"/>`,
+      )
+    }
     const lastPoint = cur.points[cur.points.length - 1]!
     parts.push(
       `<circle cx="${num(px(Math.max(lastPoint.x, cur.elapsed)))}" cy="${num(py(cur.pct))}" r="4" fill="${CURRENT}"/>`,
