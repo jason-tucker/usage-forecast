@@ -9,6 +9,7 @@ import {
   fmtDate,
   consumption,
   currentPct,
+  resetsIn,
   forecast,
   recentRates,
   downsample,
@@ -1440,4 +1441,197 @@ test('the reset hint shows only when the limit is predicted before the reset', (
   const ok = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
   expect(paneFacts(ok).rows.some(r => r.label === 'Warning')).toBe(false)
   expect(statLines(ok).join('\n')).not.toMatch(/if you have a reset/)
+})
+
+// Reset markers (a session saw a reading fall to ~0 inside its own key).
+const withMarks = (w: StoredWindow, r: number[]): StoredWindow => ({ ...w, r })
+
+function fiveHour(list: [number, number][], r?: number[]) {
+  const start = RESET_B - 5 * HOUR
+  const w = stored('five_hour', RESET_B, list.map(([m, p]) => [start + m * 60_000, p] as [number, number]))
+  return analyze(
+    groupWindows([r ? withMarks(w, r.map(m => start + m * 60_000)) : w], 'five_hour'),
+    'five_hour',
+    start + 3 * HOUR,
+  )!
+}
+
+test('a marked 5-hour reset followed by fast use within 15 minutes is a reset', () => {
+  // 30 at 1 h, 0 at 2 h (marked), then 25 and 40 within 10 minutes, 60 at 3 h
+  const list: [number, number][] = [[60, 30], [120, 0], [125, 25], [130, 40], [180, 60]]
+  const a = fiveHour(list, [120])
+  expect(a.current!.pct).toBe(60)
+  // 30 before + 25 + 15 + 20 after the reset
+  expect(near(a.current!.used, 90)).toBe(true)
+  expect(a.current!.resets.length).toBe(1)
+  expect(a.current!.resets[0]!.before).toBe(30)
+  expect(near(a.current!.resets[0]!.x, 2 * HOUR)).toBe(true)
+  // 60 + 90 / 3 h x 2 h = 120
+  expect(a.projected).toBe(120)
+  // without a marker the same readings are read as stale (no reset, used 60)
+  const old = fiveHour(list)
+  expect(old.current!.resets.length).toBe(0)
+  expect(near(old.current!.used, 60)).toBe(true)
+})
+
+test('a marked reset as the latest reading shows the post-reset level at once', () => {
+  const a = fiveHour([[60, 50], [120, 0]], [120])
+  expect(a.current!.pct).toBe(0)
+  expect(near(a.current!.used, 50)).toBe(true)
+  expect(a.current!.resets[0]!.before).toBe(50)
+  expect(paneFacts(a).current!.pct).toBe('0%')
+  expect(paneFacts(a).rows.find(r => r.label === 'Reset')?.note).toBe('50 pts back - 50 pts used this window')
+  // unmarked, the single low reading is held as stale
+  expect(fiveHour([[60, 50], [120, 0]]).current!.pct).toBe(50)
+})
+
+test('stale copies after a marked reset are ignored and the reset keeps its time', () => {
+  const len = 7 * DAY
+  const cur = RESET_B + 100 * DAY
+  const start = cur - len
+  const w = stored('seven_day', cur, [
+    [start + 1.94 * DAY, 31],
+    [start + 1.95 * DAY, 0],
+    [start + 1.955 * DAY, 30],
+    [start + 1.956 * DAY, 18],
+    [start + 1.96 * DAY, 2],
+  ])
+  const a = analyze(
+    groupWindows([withMarks(w, [start + 1.95 * DAY])], 'seven_day'),
+    'seven_day',
+    start + 2 * DAY,
+  )!
+  expect(a.current!.pct).toBe(2)
+  expect(near(a.current!.used, 33)).toBe(true)
+  expect(a.current!.resets.length).toBe(1)
+  expect(near(a.current!.resets[0]!.x, 1.95 * DAY)).toBe(true)
+  expect(a.current!.resets[0]!.before).toBe(31)
+})
+
+test('data without markers analyses exactly as before; a marker with no low reading is ignored', () => {
+  const len = 7 * DAY
+  const cur = RESET_B + 100 * DAY
+  const start = cur - len
+  const list = JASON.map(p => [start + p.x, p.pct] as [number, number])
+  const run = (w: StoredWindow) =>
+    analyze(groupWindows([w], 'seven_day'), 'seven_day', start + 2.72 * DAY)!
+  const base = stored('seven_day', cur, list)
+  const plain = run(base)
+  expect(run({ ...base, r: [] })).toEqual(plain)
+  const noLow = run(withMarks(base, [start + 1.5 * DAY, start + 2.22 * DAY]))
+  expect(noLow.current!.pct).toBe(plain.current!.pct)
+  expect(noLow.current!.used).toBe(plain.current!.used)
+  expect(noLow.current!.resets).toEqual(plain.current!.resets)
+  expect(noLow.cone).toEqual(plain.cone)
+  expect(noLow.paceDelta).toBe(plain.paceDelta)
+  expect(plain.current!.w.resetMarks).toBe(undefined)
+})
+
+test('a measured fall to ~0 inside one key records a marker; nothing else does', async () => {
+  const $ = fake()
+  const t = RESET_A - 3 * HOUR
+  const lim = (pct: number) => [{ kind: 'five_hour', percentUsed: pct, resetsAt: iso(RESET_A) }]
+  const get = async (sid: string) =>
+    (await $.store.get(`w:five_hour:${RESET_A}:${sid}`)) as StoredWindow
+  await recordSamples($, lim(31), t, 'sa')
+  await recordSamples($, lim(22), t + 1000, 'sa') // down 9, not to ~0
+  await recordSamples($, lim(12), t + 2000, 'sa')
+  await recordSamples($, lim(8), t + 3000, 'sa')
+  expect((await get('sa')).r).toBe(undefined)
+  await recordSamples($, lim(0), t + 4000, 'sa') // 8 -> 0: down only 8
+  expect((await get('sa')).r).toBe(undefined)
+  await recordSamples($, lim(40), t + 5000, 'sa')
+  await recordSamples($, lim(2), t + 6000, 'sa') // 40 -> 2
+  expect((await get('sa')).r).toEqual([t + 6000])
+  // another session starting at 0 has no earlier reading in its own key
+  await recordSamples($, lim(0), t + 7000, 'sb')
+  expect((await get('sb')).r).toBe(undefined)
+  // a cached reading never marks
+  await recordSamples($, lim(50), t + 8000, 'sc')
+  await recordSamples($, lim(0), t + 9000, 'sc', { cached: true })
+  expect((await get('sc')).r).toBe(undefined)
+  // the marker survives later writes of the key
+  await recordSamples($, lim(5), t + 10_000, 'sa')
+  expect((await get('sa')).r).toEqual([t + 6000])
+})
+
+test('compaction keeps the markers of every key, and a window clusters them', async () => {
+  const $ = fake()
+  const t = RESET_A - 2 * HOUR
+  const lim = (pct: number) => [{ kind: 'five_hour', percentUsed: pct, resetsAt: iso(RESET_A) }]
+  for (const [sid, off] of [['a', 0], ['b', 20_000]] as const) {
+    await recordSamples($, lim(30), t + off, sid)
+    await recordSamples($, lim(0), t + 60_000 + off, sid)
+    await recordSamples($, lim(4), t + 120_000 + off, sid)
+  }
+  expect((await $.store.keys()).length).toBe(2)
+  // a new window opens after the old one reset: that triggers the compaction
+  await recordSamples($, [{ kind: 'five_hour', percentUsed: 1, resetsAt: iso(RESET_B) }], RESET_A + HOUR, 'a')
+  const merged = (await $.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow
+  expect(merged.r).toEqual([t + 60_000, t + 80_000])
+  await compactPast($, RESET_A + HOUR) // idempotent
+  expect(((await $.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow).r).toEqual(merged.r)
+  // the two sessions saw one reset: the window keeps the earliest
+  const w = groupWindows(await loadAll($), 'five_hour')
+  expect(w[0]?.resetMarks).toEqual([t + 60_000])
+  expect(w[1]?.resetMarks).toBe(undefined)
+  // a merged window without markers gets no `r`
+  const $2 = fake()
+  await $2.store.set(`w:five_hour:${RESET_A}:a`, stored('five_hour', RESET_A, [[t, 5]]))
+  await compactPast($2, RESET_A + HOUR)
+  expect('r' in ((await $2.store.get(`w:five_hour:${RESET_A}:merged`)) as object)).toBe(false)
+})
+
+test('stored values with or without markers load; a malformed marker list is treated as absent', async () => {
+  const $ = fake()
+  const base = stored('five_hour', RESET_A, [[1000, 5]])
+  await $.store.set(`w:five_hour:${RESET_A}:old`, base)
+  await $.store.set(`w:five_hour:${RESET_A}:new`, { ...base, r: [1000] })
+  await $.store.set(`w:five_hour:${RESET_A}:empty`, { ...base, r: [] })
+  await $.store.set(`w:five_hour:${RESET_A}:str`, { ...base, r: 'x' })
+  await $.store.set(`w:five_hour:${RESET_A}:mixed`, { ...base, r: [1000, 'x'] })
+  await $.store.set(`w:five_hour:${RESET_A}:null`, { ...base, r: null })
+  const all = await loadAll($)
+  // a malformed list is dropped, the samples beside it are kept
+  expect(all.length).toBe(6)
+  expect(all.every(w => w.s.length === 1)).toBe(true)
+  expect(all.map(w => w.r).filter(r => r !== undefined).length).toBe(2)
+})
+
+test('compaction keeps the reset reading and the level before it when use resumes fast', async () => {
+  const $ = fake()
+  const len = 5 * HOUR
+  const t0 = RESET_A - len
+  // a rise to 40 over 2 h, a reset (marked) to 0, then a fast rise to 30 (a
+  // reading every 20 s: the reset reading is one of many)
+  const sorted: Sample[] = []
+  for (let i = 0; i <= 360; i++) sorted.push({ t: t0 + i * 20_000, pct: Math.round(i / 9) })
+  const mark = t0 + 361 * 20_000
+  sorted.push({ t: mark, pct: 0 })
+  for (let i = 1; i <= 300; i++) sorted.push({ t: mark + i * 20_000, pct: Math.min(30, i) })
+  await $.store.set(`w:five_hour:${RESET_A}:a`, { kind: 'five_hour', resets: RESET_A, s: sorted, r: [mark] })
+  const before = analyze(groupWindows(await loadAll($), 'five_hour'), 'five_hour', RESET_A + HOUR)!
+  await compactPast($, RESET_A + HOUR)
+  const merged = (await $.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow
+  expect(merged.s.some(x => x.t === mark && x.pct === 0)).toBe(true)
+  const after = analyze(groupWindows(await loadAll($), 'five_hour'), 'five_hour', RESET_A + HOUR)!
+  expect(after.previous[0]!.final).toBe(before.previous[0]!.final)
+  expect(after.previous[0]!.final).toBe(30)
+  expect(resetsIn(after.previous[0]!.points, len, after.previous[0]!.marks).length).toBe(1)
+  await compactPast($, RESET_A + HOUR) // idempotent
+  expect(((await $.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow).s).toEqual(merged.s)
+})
+
+// A cached first reading can be a stale high; a measured 0 after it in the same
+// key then looks like a fall. The store cannot tell (the sample has no flag), so
+// this records a marker: documented here, not guarded.
+test('a measured 0 after a cached first reading in one key records a marker', async () => {
+  const $ = fake()
+  const t = RESET_A - 2 * HOUR
+  const lim = (pct: number) => [{ kind: 'five_hour', percentUsed: pct, resetsAt: iso(RESET_A) }]
+  await recordSamples($, lim(50), t, 'sx', { cached: true })
+  await recordSamples($, lim(0), t + 1000, 'sx')
+  const v = (await $.store.get(`w:five_hour:${RESET_A}:sx`)) as StoredWindow
+  expect(v.s.map(x => x.pct)).toEqual([50, 0])
+  expect(v.r).toEqual([t + 1000])
 })
