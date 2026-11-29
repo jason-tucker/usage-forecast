@@ -69,6 +69,29 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The footer's Usage button, beside the engine's mode labels. Options are
+  // fixed per activation, so with the setting off no hook is registered.
+  if (settings.showButton) {
+    on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
+      const { Box, Button } = $.ui.resolve(e)
+      const base = await next(e)
+      return (
+        <Box>
+          {base}
+          <Button
+            key="usage"
+            onPress={() => {
+              // A refusal is not worth a message.
+              $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+            }}
+          >
+            Usage
+          </Button>
+        </Box>
+      )
+    })
+  }
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui

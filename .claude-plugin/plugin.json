@@ -10,7 +10,7 @@
     "showButton": {
       "type": "boolean",
       "title": "Show the Usage button",
-      "description": "Show a Usage button in the session footer that opens the pane (coming in a later release). Takes effect after the plugin reloads.",
+      "description": "Show a Usage button in the session footer that opens the pane. Takes effect after the plugin reloads.",
       "default": true
     },
     "defaultWindow": {

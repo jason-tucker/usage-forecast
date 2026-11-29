@@ -2046,3 +2046,56 @@ test('settings never reach the store: only w: keys after a session', { options: 
   expect(keys.length).toBeGreaterThan(0)
   expect(keys.every(k => k.startsWith('w:'))).toBe(true)
 })
+
+const MODE = { plugin: 'usage-forecast', component: 'SessionMode', props: { modes: ['focus'] } } as const
+
+test('showButton on: the footer button follows the engine labels; a press opens the pane', async ($, on) => {
+  const opened: { id: string; title?: string }[] = []
+  on('ui.render', { component: 'SessionMode' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>focus</Text>
+  })
+  on('ui.open', (_, e) => {
+    opened.push({ id: e.id, title: e.title })
+    return { value: { isPlaced: true } }
+  })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...MODE, surface })
+    expect(await ui.drawn()).toMatchObject({ children: [{ type: 'Text' }, { type: 'Button', props: { key: 'usage' } }] })
+    expect((await ui.find({ type: 'Button', key: 'usage' }))?.text).toBe('Usage')
+    await ui.press({ key: 'usage' })
+    await ui.unmount()
+  }
+  expect(opened).toEqual([
+    { id: 'usage-forecast', title: 'Usage' },
+    { id: 'usage-forecast', title: 'Usage' },
+  ])
+})
+
+test('showButton on: a refused open throws nothing', async ($, on) => {
+  on('ui.render', { component: 'SessionMode' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>focus</Text>
+  })
+  on('ui.open', () => {
+    throw new Error('refused')
+  })
+  const ui = await $.ui.mount({ ...MODE, surface: 'desktop' })
+  await ui.press({ key: 'usage' })
+  expect(await ui.find({ type: 'Button', key: 'usage' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('showButton off: the footer is the engine labels alone', { options: { showButton: false } }, async ($, on) => {
+  on('ui.render', { component: 'SessionMode' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>focus</Text>
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...MODE, surface })
+    expect(await ui.find({ type: 'Button', key: 'usage' })).toBeUndefined()
+    expect(await ui.drawn()).toMatchObject({ type: 'Text' })
+    await ui.unmount()
+  }
+})
