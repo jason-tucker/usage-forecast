@@ -239,7 +239,7 @@ export function chartSvg(a: Analysis): string | undefined {
     )
     const lastPoint = cur.points[cur.points.length - 1]!
     parts.push(
-      `<circle cx="${num(px(Math.max(lastPoint.x, cur.elapsed)))}" cy="${num(py(lastPoint.pct))}" r="4" fill="${CURRENT}"/>`,
+      `<circle cx="${num(px(Math.max(lastPoint.x, cur.elapsed)))}" cy="${num(py(cur.pct))}" r="4" fill="${CURRENT}"/>`,
     )
   }
   parts.push(...labels.map(textOf))

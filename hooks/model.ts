@@ -318,6 +318,11 @@ export const RATE_BASE_MS: Readonly<Record<string, number>> = {
   seven_day: DAY,
 }
 
+// A drop judged stale or a reset may wait this long for the reading that
+// settles it (16.8 h of 7 days, 30 min of 5 hours); later than that, a reading
+// back at the old level is usage after a reset.
+export const RECOVER_FRACTION = 0.1
+
 // Readings this close to one another may include a stale cached value.
 function staleMs(lenMs: number): number {
   return Math.min(30 * 60_000, 0.05 * lenMs)
@@ -325,15 +330,16 @@ function staleMs(lenMs: number): number {
 
 // What the readings after a drop at i settle at: the lowest reading above
 // EARLY_ZERO_PCT within STALE_MS after it, or, with none there, the first
-// later one above it (however late). Near-zero readings are skipped: another
-// stale low and real use just after a reset look the same.
-function settleAfter(points: readonly Point[], i: number, W: number): number | undefined {
+// later one above it, if it comes within RECOVER_FRACTION of the window.
+// Near-zero readings are skipped: another stale low and real use just after a
+// reset look the same.
+function settleAfter(points: readonly Point[], i: number, W: number, R: number): number | undefined {
   const p = points[i]!
   let m: number | undefined
   for (let j = i + 1, k = 0; j < points.length; j++, k++) {
     const q = points[j]!
     const inside = k < STALE_AHEAD && q.x - p.x <= W
-    if (!inside && m !== undefined) break
+    if (!inside && (m !== undefined || q.x - p.x > R)) break
     if (q.pct > EARLY_ZERO_PCT) {
       m = Math.min(m ?? Infinity, q.pct)
       if (!inside) break
@@ -342,18 +348,36 @@ function settleAfter(points: readonly Point[], i: number, W: number): number | u
   return m
 }
 
-// Cumulative usage consumed since the window start, as (elapsed, points).
-// Handles resets inside a window (the pct falls back to ~0; usage counted
-// before it stays) and stale cached readings (low or high readings among real
-// ones). Starts at the (0, 0) anchor.
-export function consumption(points: readonly Point[], lenMs: number): Point[] {
+// A drop at i from level L: stale (a cached low) or a reset.
+function staleDrop(points: readonly Point[], i: number, L: number, W: number, R: number): boolean {
+  const p = points[i]!
+  const after: number[] = []
+  let past = false
+  for (let j = i + 1, k = 0; j < points.length; j++, k++) {
+    const q = points[j]!
+    if (k >= STALE_AHEAD || q.x - p.x > W) {
+      past = true
+      break
+    }
+    after.push(q.pct)
+  }
+  // Usage above the old level just after the drop: there was no reset.
+  if (after.some(v => v > L)) return true
+  // Everything after it settles back at the old level.
+  const settle = settleAfter(points, i, W, R)
+  if (settle !== undefined && settle >= L) return true
+  // Too soon to tell (nothing after it yet, or readings near the old level
+  // still in its stale span): held as stale until a later reading decides.
+  if (!past && (after.length === 0 || Math.max(...after) >= L - RESET_DROP_PTS)) return true
+  return false
+}
+
+type Walk = { out: Point[]; level: number }
+
+function walk(points: readonly Point[], lenMs: number): Walk {
   const W = staleMs(lenMs)
+  const R = RECOVER_FRACTION * lenMs
   const n = points.length
-  // In order: a drop to EARLY_ZERO_PCT or lower, at least RESET_DROP_PTS below
-  // the readings just before it (with none within STALE_MS, the last one
-  // before it, so a reset taken while idle counts), is a stale low when the
-  // readings after it settle back at or above the reading before it; otherwise
-  // it is a reset. A stale low is left out of every later judgement and level.
   const isReset: boolean[] = []
   const stale: boolean[] = []
   let last: number | undefined // the latest reading that is not a stale low
@@ -362,14 +386,22 @@ export function consumption(points: readonly Point[], lenMs: number): Point[] {
     isReset.push(false)
     stale.push(false)
     if (p.pct <= EARLY_ZERO_PCT && last !== undefined) {
-      let before = Infinity
-      for (let j = i - 1, k = 0; j >= 0 && k < STALE_AHEAD && p.x - points[j]!.x <= W; j--, k++) {
-        if (!stale[j]) before = Math.min(before, points[j]!.pct)
+      // The readings just before it: within STALE_MS, or with none there,
+      // those within STALE_MS up to the last one before it.
+      let lo = Infinity
+      let hi = -Infinity
+      const span = (end: number, x: number) => {
+        for (let j = end, k = 0; j >= 0 && k < STALE_AHEAD && x - points[j]!.x <= W; j--, k++) {
+          if (!stale[j]) {
+            lo = Math.min(lo, points[j]!.pct)
+            hi = Math.max(hi, points[j]!.pct)
+          }
+        }
       }
-      if (before === Infinity) before = points[last]!.pct
-      if (before >= p.pct + RESET_DROP_PTS) {
-        const settle = settleAfter(points, i, W)
-        if (settle !== undefined && settle >= points[last]!.pct) stale[i] = true
+      span(i - 1, p.x)
+      if (lo === Infinity) span(last, points[last]!.x)
+      if (lo >= p.pct + RESET_DROP_PTS) {
+        if (staleDrop(points, i, hi, W, R)) stale[i] = true
         else isReset[i] = true
       }
     }
@@ -377,6 +409,7 @@ export function consumption(points: readonly Point[], lenMs: number): Point[] {
   }
   const out: Point[] = [{ x: 0, pct: 0 }]
   let top = 0
+  let peak: number | undefined // the highest level before the latest reset
   let c = 0
   for (let i = 0; i < n; i++) {
     const p = points[i]!
@@ -384,23 +417,48 @@ export function consumption(points: readonly Point[], lenMs: number): Point[] {
       out.push({ x: p.x, pct: c })
       continue
     }
-    // The level: the lowest reading just after it within the same segment,
-    // which drops stale highs (cached readings from before a reset).
+    // Only a reading after a reset, not above the level before it, can be a
+    // cached copy from before the reset (a stale high): its level is the
+    // lowest reading just after it within the same segment.
     let v = p.pct
+    const copy = isReset[i] || (peak !== undefined && p.pct <= peak)
     let k = 0
-    for (let j = i + 1; j < n && !isReset[j] && k < STALE_AHEAD && points[j]!.x - p.x <= W; j++, k++) {
+    for (let j = i + 1; copy && j < n && !isReset[j] && k < STALE_AHEAD && points[j]!.x - p.x <= W; j++, k++) {
       if (!stale[j]) v = Math.min(v, points[j]!.pct)
     }
     if (isReset[i]) {
+      peak = Math.max(peak ?? 0, top)
       top = v
       c += v
-    } else if (v > top) {
-      c += v - top
-      top = v
+    } else {
+      // A jump of RESET_DROP_PTS or more to such a level is checked against
+      // the next reading too, however late.
+      if (copy && v - top >= RESET_DROP_PTS) {
+        let j = i + 1
+        while (j < n && stale[j]) j++
+        if (j < n && !isReset[j]) v = Math.min(v, points[j]!.pct)
+      }
+      if (v > top) {
+        c += v - top
+        top = v
+      }
     }
     out.push({ x: p.x, pct: c })
   }
-  return out
+  return { out, level: top }
+}
+
+// Cumulative usage consumed since the window start, as (elapsed, points).
+// Handles resets inside a window (the pct falls back to ~0; usage counted
+// before it stays) and stale cached readings (low or high readings among real
+// ones). Starts at the (0, 0) anchor.
+export function consumption(points: readonly Point[], lenMs: number): Point[] {
+  return walk(points, lenMs).out
+}
+
+// The current usage, stale readings left out: the level the readings stand at.
+export function currentPct(points: readonly Point[], lenMs: number): number {
+  return walk(points, lenMs).level
 }
 
 // Rates of consumption over the last base/4, base and 3*base (each clipped to
@@ -625,7 +683,7 @@ export function analyze(
   if (curW) {
     const points = pointsOf(curW)
     const elapsed = Math.min(lenMs, Math.max(0, now - (curW.resets - lenMs)))
-    const pct = points[points.length - 1]?.pct ?? 0
+    const pct = currentPct(points, lenMs)
     current = { w: curW, points, elapsed, pct }
     projected = projection(pct, elapsed, lenMs)
     history = buildCone(pct, elapsed, lenMs, previous)
