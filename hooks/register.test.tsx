@@ -1167,7 +1167,7 @@ function chartLabels(svg: string) {
   const labels = [...svg.matchAll(/<text x="([\d.-]+)" y="([\d.-]+)" text-anchor="(start|end)"[^>]*>([^<]*)<\/text>/g)]
     .map(m => ({ x: Number(m[1]), y: Number(m[2]), anchor: m[3] as 'start' | 'end', text: m[4]! }))
   const hit = labels.find(l => /^100% in|^limit reached$/.test(l.text))
-  const last = labels.find(l => l.text.startsWith('last window last seen'))
+  const last = labels.find(l => l.text.startsWith('last window ended at'))
   const circle = (fill: string) => {
     const m = svg.match(new RegExp(`<circle cx="([\\d.]+)" cy="([\\d.]+)" r="3" fill="${fill}"/>`))
     return m ? { x: Number(m[1]), y: Number(m[2]) } : undefined
@@ -1384,11 +1384,11 @@ test('the Reset row says when it was used, what it gave back and the usage', () 
   const when = fmtDate(RESET_B + 100 * DAY - 7 * DAY + 1.95 * DAY)
   const f = paneFacts(a)
   const row = f.rows.find(r => r.label === 'Reset')!
-  expect(row.value).toBe(`used ${when}`)
-  expect(row.value).toMatch(/^used [A-Z][a-z]{2} \d{1,2} \d\d:\d\d$/)
-  expect(row.note).toBe('31 pts back - 78 pts used this window')
+  expect(row.value).toBe(when)
+  expect(row.value).toMatch(/^[A-Z][a-z]{2} \d{1,2} \d\d:\d\d$/)
+  expect(row.note).toBe('gave back 31 pts \u00b7 78 pts used this window')
   expect(row.warn).toBe(undefined)
-  expect(statLines(a).join('\n')).toContain(`Reset: used ${when}, 31 pts back - 78 pts used this window.`)
+  expect(statLines(a).join('\n')).toContain(`Reset: ${when}, gave back 31 pts · 78 pts used this window.`)
   // no reset in the window: no row
   const len = 5 * HOUR
   const start = RESET_B - len
@@ -1422,7 +1422,7 @@ test('an earlier window ends at its level, not at a stale last reading', () => {
   )!
   expect(a.previous[0]?.peak).toBe(94)
   expect(a.previous[0]?.final).toBe(94)
-  expect(statLines(a).join('\n')).toMatch(/last seen at 94%, peak 94%/)
+  expect(statLines(a).join('\n')).toMatch(/ended at 94%, peak 94%/)
 })
 
 test('the reset hint shows only when the limit is predicted before the reset', () => {
@@ -1430,9 +1430,10 @@ test('the reset hint shows only when the limit is predicted before the reset', (
   const hit = paneFacts(jasonAnalysis()).rows.find(r => r.label === 'Warning')!
   expect(hit.value).toBe('Limit hit before reset')
   expect(hit.warn).toBe(true)
-  expect(hit.note).toBe('if you have a reset, using it at the limit refills 100 pts: ~2d 2h at this rate')
+  // the window already holds a reset, so it is "another"
+  expect(hit.note).toBe('if you have another usage reset, using it at the limit refills 100 pts: ~2d 2h at this rate')
   expect(statLines(jasonAnalysis()).join('\n')).toMatch(
-    /Warning: if you have a reset, using it at the limit refills 100 pts: ~2d 2h at this rate\./,
+    /Warning: limit hit before reset; if you have another usage reset, using it at the limit refills 100 pts: ~2d 2h at this rate\./,
   )
   // 16 pts/h to 80% at reset: no Warning, no hint
   const len = 5 * HOUR
@@ -1440,7 +1441,7 @@ test('the reset hint shows only when the limit is predicted before the reset', (
   const pts = Array.from({ length: 8 }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 4 * (i + 1)] as [number, number])
   const ok = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
   expect(paneFacts(ok).rows.some(r => r.label === 'Warning')).toBe(false)
-  expect(statLines(ok).join('\n')).not.toMatch(/if you have a reset/)
+  expect(statLines(ok).join('\n')).not.toMatch(/usage reset/)
 })
 
 // Reset markers (a session saw a reading fall to ~0 inside its own key).
@@ -1480,7 +1481,7 @@ test('a marked reset as the latest reading shows the post-reset level at once', 
   expect(near(a.current!.used, 50)).toBe(true)
   expect(a.current!.resets[0]!.before).toBe(50)
   expect(paneFacts(a).current!.pct).toBe('0%')
-  expect(paneFacts(a).rows.find(r => r.label === 'Reset')?.note).toBe('50 pts back - 50 pts used this window')
+  expect(paneFacts(a).rows.find(r => r.label === 'Reset')?.note).toBe('gave back 50 pts · 50 pts used this window')
   // unmarked, the single low reading is held as stale
   expect(fiveHour([[60, 50], [120, 0]]).current!.pct).toBe(50)
 })
@@ -1634,4 +1635,197 @@ test('a measured 0 after a cached first reading in one key records a marker', as
   const v = (await $.store.get(`w:five_hour:${RESET_A}:sx`)) as StoredWindow
   expect(v.s.map(x => x.pct)).toEqual([50, 0])
   expect(v.r).toEqual([t + 1000])
+})
+
+// CP3: the chart, the wording and the edges of reset handling.
+
+test('chart: a dashed marker and a "reset" label at each reset, clear of the other labels', () => {
+  const a = jasonAnalysis()
+  const svg = chartSvg(a)!
+  const rx = 38 + (a.current!.resets[0]!.x / a.lenMs) * (W - 38 - 14)
+  const m = [...svg.matchAll(/<line x1="([\d.]+)" x2="([\d.]+)" y1="22" y2="246" stroke="#2f81f7" stroke-opacity="0.5" stroke-dasharray="4 3"\/>/g)]
+  expect(m.length).toBe(1)
+  expect(near(Number(m[0]![1]), rx, 0.06)).toBe(true)
+  const labels = [...svg.matchAll(/<text x="([\d.-]+)" y="([\d.-]+)" text-anchor="(start|end)"[^>]*>([^<]*)<\/text>/g)]
+    .map(t => ({ x: Number(t[1]), y: Number(t[2]), anchor: t[3] as 'start' | 'end', text: t[4]! }))
+  const reset = labels.find(l => l.text === 'reset')!
+  expect(reset).toBeDefined()
+  const rb = labelBox(reset)
+  expect(rb.x0 >= 38 && rb.x1 <= W - 14 && rb.y0 >= 22 && rb.y1 <= 246).toBe(true)
+  // beside its line
+  expect(Math.min(Math.abs(rb.x0 - rx), Math.abs(rb.x1 - rx)) <= 6).toBe(true)
+  for (const o of labels.filter(l => l !== reset && /^100% in|^last window/.test(l.text)).map(labelBox)) {
+    expect(rb.x0 < o.x1 && o.x0 < rb.x1 && rb.y0 < o.y1 && o.y0 < rb.y1).toBe(false)
+  }
+  // two resets: two markers, two labels that do not overlap each other
+  const two = fiveHour([[30, 40], [60, 0], [90, 30], [120, 0], [150, 20]], [60, 120])
+  const s2 = chartSvg(two)!
+  expect(s2.match(/stroke-opacity="0.5" stroke-dasharray="4 3"/g)?.length).toBe(2)
+  const l2 = [...s2.matchAll(/<text x="([\d.-]+)" y="([\d.-]+)" text-anchor="(start|end)"[^>]*>reset<\/text>/g)]
+    .map(t => labelBox({ x: Number(t[1]), y: Number(t[2]), anchor: t[3] as 'start' | 'end', text: 'reset' }))
+  expect(l2.length).toBe(2)
+  expect(l2[0]!.x0 < l2[1]!.x1 && l2[1]!.x0 < l2[0]!.x1 && l2[0]!.y0 < l2[1]!.y1 && l2[1]!.y0 < l2[0]!.y1).toBe(false)
+  // no reset in the window: no marker
+  const plain = fiveHour([[60, 10], [120, 20]])
+  expect(chartSvg(plain)).not.toMatch(/stroke-dasharray="4 3"|>reset</)
+})
+
+test('chart: lines are drawn from the cleaned readings and end at the level', () => {
+  const len = 5 * HOUR
+  const prevStart = RESET_A - len
+  const a = analyze(
+    groupWindows(
+      [
+        stored('five_hour', RESET_A, [
+          [prevStart + HOUR, 50],
+          [prevStart + 2 * HOUR, 94],
+          [prevStart + 2 * HOUR + 60_000, 82], // stale cached copy, last
+        ]),
+        stored('five_hour', RESET_B, [[RESET_B - len + HOUR, 10]]),
+      ],
+      'five_hour',
+    ),
+    'five_hour',
+    RESET_B - len + HOUR,
+  )!
+  const py = (p: number) => Math.round((22 + (1 - p / 100) * 224) * 10) / 10
+  const svg = chartSvg(a)!
+  const path = svg.match(/<path d="([^"]*)" fill="none" stroke="#9aa0a8"/)![1]!
+  expect(path).toContain(`V${py(94)}`)
+  expect(path).not.toContain(`V${py(82)}`)
+  // the dot sits where the line ends
+  expect(svg).toContain(`cy="${py(94)}" r="3" fill="#9aa0a8"`)
+  expect(svg).toMatch(/>last window ended at 94%</)
+  expect(svg).not.toMatch(/last seen/)
+  // the current line leaves out the stale copies (30 and 18) after the reset
+  const j = chartSvg(jasonAnalysis())!
+  const cur = j.match(/<path d="([^"]*)" fill="none" stroke="#2f81f7" stroke-width="3"/)![1]!
+  expect(cur).not.toContain(`V${py(30)}`)
+  expect(cur).not.toContain(`V${py(18)}`)
+  expect(cur).toContain(`V${py(47)}`)
+  expect(jasonAnalysis().current!.clean.map(p => p.pct)).not.toContain(30)
+  expect(jasonAnalysis().current!.clean.at(-1)!.pct).toBe(47)
+})
+
+test('wording: the Reset row for one reset and for several', () => {
+  const one = fiveHour([[60, 50], [120, 0], [150, 20]], [120])
+  const row = paneFacts(one).rows.find(r => r.label === 'Reset')!
+  expect(row.value).toBe(fmtDate(RESET_B - 5 * HOUR + 120 * 60_000))
+  expect(row.note).toBe('gave back 50 pts \u00b7 70 pts used this window')
+  const two = fiveHour([[30, 40], [60, 0], [90, 30], [120, 0], [150, 20]], [60, 120])
+  expect(two.current!.resets.length).toBe(2)
+  const latest = fmtDate(RESET_B - 5 * HOUR + 120 * 60_000)
+  const r2 = paneFacts(two).rows.find(r => r.label === 'Reset')!
+  expect(r2.value).toBe('2 resets, 70 pts back')
+  expect(r2.note).toBe(`latest ${latest} \u00b7 90 pts used this window`)
+  expect(statLines(two).join('\n')).toContain(`Reset: 2 resets, 70 pts back, latest ${latest} \u00b7 90 pts used this window.`)
+})
+
+test('wording: a plain window gets the plain hint, a window with a reset gets "another"', () => {
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  // 40 pts/h: the limit is hit well before the reset, no reset in the window
+  const pts = Array.from({ length: 8 }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 10 * (i + 1)] as [number, number])
+  const a = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
+  expect(a.current!.resets.length).toBe(0)
+  const w = paneFacts(a).rows.find(r => r.label === 'Warning')!
+  expect(w.value).toBe('Limit hit before reset')
+  expect(w.note).toMatch(/^if you have a usage reset, using it at the limit refills 100 pts: ~/)
+  expect(statLines(a).join('\n')).toMatch(/Warning: limit hit before reset; if you have a usage reset, /)
+})
+
+test('an early-ended window is listed with its real end', () => {
+  const len = 5 * HOUR
+  const tA = RESET_A - 3 * HOUR // a usage reset at this time opened a new window
+  const w = analyze(
+    groupWindows(
+      [
+        stored('five_hour', RESET_A, [[RESET_A - len + HOUR, 40], [tA - 600_000, 70]]),
+        stored('five_hour', tA + len, [[tA, 0], [tA + 30 * 60_000, 10]]),
+      ],
+      'five_hour',
+    ),
+    'five_hour',
+    tA + HOUR,
+  )!
+  expect(w.current!.w.resets).toBe(tA + len)
+  expect(w.previous[0]!.endedAt).toBe(tA)
+  const f = paneFacts(w)
+  expect(f.earlier[0]).toEqual({ date: fmtDate(tA), final: '70%', peak: '70%', early: true })
+  expect(statLines(w).join('\n')).toContain(`Earlier, reset early ${fmtDate(tA)}: ended at 70%, peak 70%.`)
+  // the line and dot stop at the real end, not at the window's end
+  const svg = chartSvg(w)!
+  const px = (x: number) => 38 + (x / len) * (W - 38 - 14)
+  const endX = tA - (RESET_A - len)
+  const dot = svg.match(/<circle cx="([\d.]+)" cy="[\d.]+" r="3" fill="#9aa0a8"\/>/)!
+  expect(near(Number(dot[1]), px(endX), 0.06)).toBe(true)
+  // an ordinary ended window has no end of its own
+  const plain = analyze(
+    groupWindows(
+      [stored('five_hour', RESET_A, [[RESET_A - len + HOUR, 40]]), stored('five_hour', RESET_B, [[RESET_B - len + HOUR, 5]])],
+      'five_hour',
+    ),
+    'five_hour',
+    RESET_B - len + HOUR,
+  )!
+  expect(plain.previous[0]!.endedAt).toBe(undefined)
+  expect(paneFacts(plain).earlier[0]!.early).toBe(undefined)
+})
+
+test('when readings stop, the pane says since when', () => {
+  const len = 5 * HOUR
+  const last = RESET_A - len + 2 * HOUR
+  const a = analyze(
+    groupWindows([stored('five_hour', RESET_A, [[RESET_A - len + HOUR, 50], [last, 94]])], 'five_hour'),
+    'five_hour',
+    RESET_A + 28 * HOUR,
+  )!
+  expect(a.current).toBe(undefined)
+  expect(a.lastReading).toBe(last)
+  expect(paneFacts(a).empty).toBe(`No 5-hour reading since ${fmtDate(last)}`)
+  expect(statLines(a)[0]).toBe(`No 5-hour window is active: no reading since ${fmtDate(last)}.`)
+  // nothing recorded at all: the old wording
+  const none = analyze([], 'five_hour', RESET_A)!
+  expect(none.lastReading).toBe(undefined)
+  expect(paneFacts(none).empty).toBe('No 5-hour window active')
+})
+
+test('the chart alt text mentions the resets', async ($, on) => {
+  mock.store(on)
+  const clock = mock.clock(on, { now: RESET_A - 4 * HOUR })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  const read = (pct: number) =>
+    $.session.measure({
+      context: { window: 200000 },
+      rateLimits: [{ kind: 'five_hour', percentUsed: pct, resetsAt: iso(RESET_A) }],
+      changed: ['rateLimits'],
+    })
+  await read(40)
+  await clock.set(RESET_A - 4 * HOUR + 600_000)
+  await read(0) // a measured fall to ~0 in the same key: a usage reset
+  await clock.set(RESET_A - 4 * HOUR + 1_200_000)
+  await read(6)
+  await clock.set(RESET_A - 2 * HOUR)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const svg = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
+  expect(svg?.props?.alt).toMatch(/ A usage reset at [A-Z][a-z]{2} \d{1,2} \d\d:\d\d gave back 40 points, marked by a dashed vertical line\.$/)
+  await ui.unmount()
+})
+
+test('compaction keeps same-time samples of different keys', async () => {
+  const $ = fake()
+  const t = RESET_A - 2 * HOUR
+  await $.store.set(`w:five_hour:${RESET_A}:a`, stored('five_hour', RESET_A, [[t, 10], [t + 1000, 20]]))
+  await $.store.set(`w:five_hour:${RESET_A}:b`, stored('five_hour', RESET_A, [[t + 1000, 25], [t + 2000, 30]]))
+  await compactPast($, RESET_A + HOUR)
+  const merged = (await $.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow
+  expect(merged.s.map(x => x.pct)).toEqual([10, 20, 25, 30])
+  expect(merged.s.map(x => x.t)).toEqual([t, t + 1000, t + 1000, t + 2000])
+  // with a marker at that time both are still kept
+  const $2 = fake()
+  await $2.store.set(`w:five_hour:${RESET_A}:a`, { ...stored('five_hour', RESET_A, [[t, 10], [t + 1000, 20]]), r: [t + 1000] })
+  await $2.store.set(`w:five_hour:${RESET_A}:b`, stored('five_hour', RESET_A, [[t + 1000, 25]]))
+  await compactPast($2, RESET_A + HOUR)
+  const m2 = (await $2.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow
+  expect(m2.s.map(x => x.pct)).toEqual([10, 20, 25])
 })

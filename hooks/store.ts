@@ -167,16 +167,16 @@ export async function compactPast($: Dollar, now: number): Promise<void> {
     const r = unionMarks(vals.map(marksOf))
     // Downsampling may drop the readings a marker stands for (the low one at
     // it and the level just before): keep both, so the reset is still found.
-    const keep = new Map<number, Sample>()
-    for (const x of downsample(all, COMPACT_SAMPLES)) keep.set(x.t, x)
+    // Kept by identity: samples of different keys can share a time.
+    const keep = new Set<Sample>(downsample(all, COMPACT_SAMPLES))
     for (const m of r) {
       const at = all.findIndex(x => x.t >= m)
       for (const i of [at - 1, at]) {
         const x = all[i]
-        if (i >= 0 && x) keep.set(x.t, x)
+        if (i >= 0 && x) keep.add(x)
       }
     }
-    const s = [...keep.values()].sort((a, b) => a.t - b.t)
+    const s = all.filter(x => keep.has(x))
     await $.store.set(
       mergedKey,
       r.length > 0
