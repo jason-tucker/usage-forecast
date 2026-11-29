@@ -25,7 +25,7 @@ export const MAX_SAMPLES_PER_KEY = 300
 export const COMPACT_SAMPLES = 60
 // X steps of the prediction cone, from now to the reset.
 export const CONE_STEPS = 24
-// Earlier windows needed before a cone is drawn; fewer fall back to the line.
+// Earlier windows needed before they are blended into the prediction.
 export const MIN_CONE_WINDOWS = 2
 // Previous windows drawn on the chart.
 export const CHART_PREVIOUS = 4
@@ -266,59 +266,310 @@ export type Analysis = {
   paceAgainst: Window | undefined
   // Linear projection of the current pct to the reset, undefined when too early.
   projected: number | undefined
-  // Prediction from earlier windows, undefined when none qualifies or too early.
+  // Prediction from recent usage, blended with earlier windows when 2 or more
+  // qualify; undefined when too early.
   cone: Cone | undefined
+  // The earlier windows alone; undefined when fewer than 2 qualify or too early.
+  history: HistoryCone | undefined
 }
 
-export type Cone = {
+// One band over elapsed time: centre and edges per x.
+type Band = { n: number; mean: number[]; lo: number[]; hi: number[] }
+
+// What earlier windows alone predict (buildCone), without a rate or a hit.
+export type HistoryCone = {
   // Earlier windows the cone is built from.
   n: number
-  // Elapsed ms from now to the window end, and the centre and band there.
   xs: number[]
   mean: number[]
   lo: number[]
   hi: number[]
 }
 
-// Each earlier window that has a value at the current elapsed point predicts
+// Pct points per ms.
+export type Rates = { lo: number; mid: number; hi: number }
+
+export type Cone = {
+  // Earlier windows blended in; 0 means recent usage only.
+  n: number
+  rate: Rates
+  // Elapsed ms from now to the window end, and the centre and band there,
+  // clamped to [current pct, 100].
+  xs: number[]
+  mean: number[]
+  lo: number[]
+  hi: number[]
+  // Elapsed ms at which centre / band edges reach 100, before the reset.
+  hit: { mean?: number; lo?: number; hi?: number }
+}
+
+// A reset inside a window: a drop to EARLY_ZERO_PCT or lower, from at least
+// this many points higher.
+export const RESET_DROP_PTS = 10
+// Readings looked at either side of one when judging a stale cached value.
+export const STALE_AHEAD = 32
+// Weight of the recent rate when earlier windows are blended in.
+export const RECENT_WEIGHT = 0.5
+// The band is never narrower than this share of the middle rate on each side.
+export const MIN_BAND_FRACTION = 0.25
+// Horizons of the recent rate: base/4, base and 3*base.
+export const RATE_BASE_MS: Readonly<Record<string, number>> = {
+  five_hour: HOUR,
+  seven_day: DAY,
+}
+
+// Readings this close to one another may include a stale cached value.
+function staleMs(lenMs: number): number {
+  return Math.min(30 * 60_000, 0.05 * lenMs)
+}
+
+// What the readings after a drop at i settle at: the lowest reading above
+// EARLY_ZERO_PCT within STALE_MS after it, or, with none there, the first
+// later one above it (however late). Near-zero readings are skipped: another
+// stale low and real use just after a reset look the same.
+function settleAfter(points: readonly Point[], i: number, W: number): number | undefined {
+  const p = points[i]!
+  let m: number | undefined
+  for (let j = i + 1, k = 0; j < points.length; j++, k++) {
+    const q = points[j]!
+    const inside = k < STALE_AHEAD && q.x - p.x <= W
+    if (!inside && m !== undefined) break
+    if (q.pct > EARLY_ZERO_PCT) {
+      m = Math.min(m ?? Infinity, q.pct)
+      if (!inside) break
+    }
+  }
+  return m
+}
+
+// Cumulative usage consumed since the window start, as (elapsed, points).
+// Handles resets inside a window (the pct falls back to ~0; usage counted
+// before it stays) and stale cached readings (low or high readings among real
+// ones). Starts at the (0, 0) anchor.
+export function consumption(points: readonly Point[], lenMs: number): Point[] {
+  const W = staleMs(lenMs)
+  const n = points.length
+  // In order: a drop to EARLY_ZERO_PCT or lower, at least RESET_DROP_PTS below
+  // the readings just before it (with none within STALE_MS, the last one
+  // before it, so a reset taken while idle counts), is a stale low when the
+  // readings after it settle back at or above the reading before it; otherwise
+  // it is a reset. A stale low is left out of every later judgement and level.
+  const isReset: boolean[] = []
+  const stale: boolean[] = []
+  let last: number | undefined // the latest reading that is not a stale low
+  for (let i = 0; i < n; i++) {
+    const p = points[i]!
+    isReset.push(false)
+    stale.push(false)
+    if (p.pct <= EARLY_ZERO_PCT && last !== undefined) {
+      let before = Infinity
+      for (let j = i - 1, k = 0; j >= 0 && k < STALE_AHEAD && p.x - points[j]!.x <= W; j--, k++) {
+        if (!stale[j]) before = Math.min(before, points[j]!.pct)
+      }
+      if (before === Infinity) before = points[last]!.pct
+      if (before >= p.pct + RESET_DROP_PTS) {
+        const settle = settleAfter(points, i, W)
+        if (settle !== undefined && settle >= points[last]!.pct) stale[i] = true
+        else isReset[i] = true
+      }
+    }
+    if (!stale[i]) last = i
+  }
+  const out: Point[] = [{ x: 0, pct: 0 }]
+  let top = 0
+  let c = 0
+  for (let i = 0; i < n; i++) {
+    const p = points[i]!
+    if (stale[i]) {
+      out.push({ x: p.x, pct: c })
+      continue
+    }
+    // The level: the lowest reading just after it within the same segment,
+    // which drops stale highs (cached readings from before a reset).
+    let v = p.pct
+    let k = 0
+    for (let j = i + 1; j < n && !isReset[j] && k < STALE_AHEAD && points[j]!.x - p.x <= W; j++, k++) {
+      if (!stale[j]) v = Math.min(v, points[j]!.pct)
+    }
+    if (isReset[i]) {
+      top = v
+      c += v
+    } else if (v > top) {
+      c += v - top
+      top = v
+    }
+    out.push({ x: p.x, pct: c })
+  }
+  return out
+}
+
+// Rates of consumption over the last base/4, base and 3*base (each clipped to
+// the elapsed time): lowest, middle (median) and highest, in pct per ms.
+// A window first seen late (first reading above EARLY_ZERO_PCT) has its first
+// reading spread evenly over the time before it, so a short span reaching back
+// past that reading is not credited with all of it.
+export function recentRates(
+  cons: readonly Point[],
+  elapsed: number,
+  kind: string,
+): Rates | undefined {
+  const base = RATE_BASE_MS[kind]
+  if (base === undefined || !(elapsed > 0)) return undefined
+  const now = valueAt(cons, elapsed)
+  if (now === undefined) return undefined
+  const fx = cons[1]?.x ?? 0
+  const fp = cons[1]?.pct ?? 0
+  const late = fx > 0 && fp > EARLY_ZERO_PCT
+  const at = (x: number) => (late && x < fx ? (fp * x) / fx : (valueAt(cons, x) ?? 0))
+  const hs = [...new Set([base / 4, base, 3 * base].map(h => Math.min(h, elapsed)))]
+  const rs = hs
+    .map(h => (now - at(elapsed - h)) / h)
+    .sort((a, b) => a - b)
+  const mid =
+    rs.length % 2
+      ? rs[(rs.length - 1) / 2]!
+      : (rs[rs.length / 2 - 1]! + rs[rs.length / 2]!) / 2
+  return {
+    lo: Math.min(rs[0]!, (1 - MIN_BAND_FRACTION) * mid),
+    mid,
+    hi: Math.max(rs[rs.length - 1]!, (1 + MIN_BAND_FRACTION) * mid),
+  }
+}
+
+function gridXs(elapsed: number, lenMs: number, steps: number): number[] {
+  const xs: number[] = []
+  for (let i = 0; i <= steps; i++) xs.push(elapsed + ((lenMs - elapsed) * i) / steps)
+  return xs
+}
+
+// Earlier windows' prediction at each x, not clamped. Each earlier window that
+// has a value at the current elapsed point predicts
 // currentPct + (its value at x - its value now). Centre is their mean, the band
-// is mean +/- one (population) standard deviation, both clamped to
-// [currentPct, 100]. Undefined when too early or no window qualifies.
+// is mean +/- one (population) standard deviation.
+function historyBand(
+  pct: number,
+  elapsed: number,
+  earlier: readonly { points: readonly Point[]; peak: number }[],
+  xs: readonly number[],
+  lenMs: number,
+): Band | undefined {
+  const base: { points: readonly Point[]; now: number }[] = []
+  for (const p of earlier) {
+    if (p.peak <= 0) continue
+    // No sample yet at this point: usage starts at 0 after a reset, so the
+    // window stood at 0, if its first sample is itself a near-zero reading
+    // (a window first seen late says nothing about where it stood).
+    if (
+      valueAt(p.points, elapsed) === undefined &&
+      (p.points[0]?.pct ?? 100) > EARLY_ZERO_PCT
+    ) {
+      continue
+    }
+    // Usage consumed, so a reset inside that window does not predict a fall.
+    const cons = consumption(p.points, lenMs)
+    base.push({ points: cons, now: valueAt(cons, elapsed) ?? 0 })
+  }
+  if (base.length < MIN_CONE_WINDOWS) return undefined
+  const mean: number[] = []
+  const lo: number[] = []
+  const hi: number[] = []
+  for (const x of xs) {
+    const preds = base.map(b => pct + ((valueAt(b.points, x) ?? b.now) - b.now))
+    const m = preds.reduce((a, v) => a + v, 0) / preds.length
+    const sd = Math.sqrt(preds.reduce((a, v) => a + (v - m) ** 2, 0) / preds.length)
+    mean.push(m)
+    lo.push(m - sd)
+    hi.push(m + sd)
+  }
+  return { n: base.length, mean, lo, hi }
+}
+
+// The earlier windows alone, clamped to [currentPct, 100]. Undefined when too
+// early or when fewer than MIN_CONE_WINDOWS windows qualify.
 export function buildCone(
   pct: number,
   elapsed: number,
   lenMs: number,
   earlier: readonly { points: readonly Point[]; peak: number }[],
   steps: number = CONE_STEPS,
+): HistoryCone | undefined {
+  if (elapsed < minProjectMs(lenMs)) return undefined
+  const xs = gridXs(elapsed, lenMs, steps)
+  const b = historyBand(pct, elapsed, earlier, xs, lenMs)
+  if (!b) return undefined
+  const clamp = (v: number) => Math.min(100, Math.max(pct, v))
+  return { n: b.n, xs, mean: b.mean.map(clamp), lo: b.lo.map(clamp), hi: b.hi.map(clamp) }
+}
+
+// First x where the (unclamped) values reach 100, linear between steps, only
+// before the end.
+function hitX(xs: readonly number[], vs: readonly number[]): number | undefined {
+  const lim = 100 - 1e-9
+  if (vs.length === 0) return undefined
+  if (vs[0]! >= lim) return xs[0]
+  for (let i = 1; i < xs.length; i++) {
+    if (vs[i]! >= lim) {
+      const v0 = vs[i - 1]!
+      const v1 = vs[i]!
+      const f = Math.min(1, (100 - v0) / (v1 - v0))
+      const x = xs[i - 1]! + f * (xs[i]! - xs[i - 1]!)
+      return x < xs[xs.length - 1]! ? x : undefined
+    }
+  }
+  return undefined
+}
+
+// The prediction: the recent rate of consumption carried to the reset, blended
+// 50/50 with the earlier windows when MIN_CONE_WINDOWS or more qualify.
+// Undefined only when too early in the window.
+export function forecast(
+  pct: number,
+  elapsed: number,
+  lenMs: number,
+  kind: string,
+  points: readonly Point[],
+  earlier: readonly { points: readonly Point[]; peak: number }[],
+  steps: number = CONE_STEPS,
 ): Cone | undefined {
   if (elapsed < minProjectMs(lenMs)) return undefined
-  const base: { points: readonly Point[]; now: number }[] = []
-  for (const p of earlier) {
-    if (p.peak <= 0) continue
-    let v = valueAt(p.points, elapsed)
-    // No sample yet at this point: usage starts at 0 after a reset, so the
-    // window stood at 0, if its first sample is itself a near-zero reading
-    // (a window first seen late says nothing about where it stood).
-    if (v === undefined && (p.points[0]?.pct ?? 100) <= EARLY_ZERO_PCT) v = 0
-    if (v !== undefined) base.push({ points: p.points, now: v })
+  const rate = recentRates(consumption(points, lenMs), elapsed, kind)
+  if (!rate) return undefined
+  const rem = lenMs - elapsed
+  // The exact x of each 100% crossing of the recent lines, so the corner is exact.
+  const set = new Set(gridXs(elapsed, lenMs, steps))
+  for (const r of [rate.lo, rate.mid, rate.hi]) {
+    if (r > 0 && pct < 100) {
+      const dx = (100 - pct) / r
+      if (dx > 0 && dx < rem) set.add(elapsed + dx)
+    }
   }
-  if (base.length < MIN_CONE_WINDOWS) return undefined
+  const xs = [...set].sort((a, b) => a - b)
+  const hist = historyBand(pct, elapsed, earlier, xs, lenMs)
+  const raw = (r: number, h: number[] | undefined) =>
+    xs.map((x, i) => {
+      const rec = pct + r * (x - elapsed)
+      return h ? RECENT_WEIGHT * rec + (1 - RECENT_WEIGHT) * h[i]! : rec
+    })
+  const mean = raw(rate.mid, hist?.mean)
+  const lo = raw(rate.lo, hist?.lo)
+  const hi = raw(rate.hi, hist?.hi)
   const clamp = (v: number) => Math.min(100, Math.max(pct, v))
-  const xs: number[] = []
-  const mean: number[] = []
-  const lo: number[] = []
-  const hi: number[] = []
-  for (let i = 0; i <= steps; i++) {
-    const x = elapsed + ((lenMs - elapsed) * i) / steps
-    const preds = base.map(b => pct + ((valueAt(b.points, x) ?? b.now) - b.now))
-    const m = preds.reduce((a, v) => a + v, 0) / preds.length
-    const sd = Math.sqrt(preds.reduce((a, v) => a + (v - m) ** 2, 0) / preds.length)
-    xs.push(x)
-    mean.push(clamp(m))
-    lo.push(clamp(m - sd))
-    hi.push(clamp(m + sd))
+  const hit: Cone['hit'] = {}
+  const hm = hitX(xs, mean)
+  const hl = hitX(xs, lo)
+  const hh = hitX(xs, hi)
+  if (hm !== undefined) hit.mean = hm
+  if (hl !== undefined) hit.lo = hl
+  if (hh !== undefined) hit.hi = hh
+  return {
+    n: hist?.n ?? 0,
+    rate,
+    xs,
+    mean: mean.map(clamp),
+    lo: lo.map(clamp),
+    hi: hi.map(clamp),
+    hit,
   }
-  return { n: base.length, xs, mean, lo, hi }
 }
 
 // Needs this much of the window behind it before a prediction is made: at
@@ -330,8 +581,6 @@ export function minProjectMs(lenMs: number): number {
 }
 // A first sample at or below this stands for a window that began at 0.
 export const EARLY_ZERO_PCT = 5
-// A straight-line limit warning needs this share of the window behind it.
-export const WARN_LINEAR_FRACTION = 0.25
 
 // A linear figure, ">100%" past the limit.
 export function fmtLinear(n: number): string {
@@ -372,13 +621,15 @@ export function analyze(
   let paceAgainst: Window | undefined
   let projected: number | undefined
   let cone: Cone | undefined
+  let history: HistoryCone | undefined
   if (curW) {
     const points = pointsOf(curW)
     const elapsed = Math.min(lenMs, Math.max(0, now - (curW.resets - lenMs)))
     const pct = points[points.length - 1]?.pct ?? 0
     current = { w: curW, points, elapsed, pct }
     projected = projection(pct, elapsed, lenMs)
-    cone = buildCone(pct, elapsed, lenMs, previous)
+    history = buildCone(pct, elapsed, lenMs, previous)
+    cone = forecast(pct, elapsed, lenMs, kind, points, previous)
     for (const p of previous) {
       const v = valueAt(p.points, elapsed)
       if (v !== undefined) {
@@ -398,6 +649,7 @@ export function analyze(
     paceAgainst,
     projected,
     cone,
+    history,
   }
 }
 
@@ -431,6 +683,45 @@ export function fmtDate(ms: number): string {
   return `${mon} ${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
+const r1 = (n: number) => String(Math.round(n * 10) / 10)
+
+// "19h 16m-1d 20h": from the time the high edge reaches 100 to the low edge;
+// undefined when the centre does not reach 100 before the reset.
+function hitRange(c: Cone, elapsed: number): string | undefined {
+  if (c.hit.mean === undefined || c.hit.hi === undefined) return undefined
+  const lo = c.hit.lo === undefined ? 'not before reset' : fmtDuration(c.hit.lo - elapsed)
+  return `${fmtDuration(c.hit.hi - elapsed)}-${lo}`
+}
+
+// Usage is at 100% already: the hit is now.
+function reachedNow(c: Cone, elapsed: number): boolean {
+  return c.hit.mean !== undefined && c.hit.mean <= elapsed
+}
+
+function sourceText(c: Cone): string {
+  return c.n > 0
+    ? `recent usage and ${c.n} earlier window${c.n === 1 ? '' : 's'}`
+    : 'recent usage'
+}
+
+function predictionText(c: Cone, elapsed: number): string {
+  const end = c.mean.length - 1
+  if (reachedNow(c, elapsed)) return `the limit is already reached, from ${sourceText(c)}.`
+  const range = hitRange(c, elapsed)
+  if (c.hit.mean !== undefined && range !== undefined) {
+    return `100% in about ${fmtDuration(c.hit.mean - elapsed)} (range ${range}), from ${sourceText(c)}, so the limit would be hit first.`
+  }
+  const hit =
+    c.hit.mean !== undefined || c.mean[end]! >= 100 ? ', so the limit would be hit first' : ''
+  return `${fmtPct(c.mean[end]!)} at reset (range ${r1(c.lo[end]!)}-${fmtPct(c.hi[end]!)}), from ${sourceText(c)}${hit}.`
+}
+
+function rateText(r: Rates, kind: string): string {
+  const per = kind === 'five_hour' ? HOUR : DAY
+  const unit = kind === 'five_hour' ? 'hour' : 'day'
+  return `${r1(r.mid * per)} pts/${unit} (range ${r1(r.lo * per)}-${r1(r.hi * per)})`
+}
+
 // The stats shown under the chart, as plain lines.
 export function statLines(a: Analysis): string[] {
   const out: string[] = []
@@ -450,28 +741,16 @@ export function statLines(a: Analysis): string[] {
     } else {
       out.push('Pace: no earlier window recorded at this point of the window.')
     }
-    const end = a.cone ? a.cone.mean.length - 1 : -1
-    if (a.cone && end >= 0) {
-      const c = a.cone
-      const r = (n: number) => Math.round(n * 10) / 10
-      const hit = c.mean[end]! >= 100 ? ', so the limit would be hit first' : ''
-      out.push(
-        `Prediction: ${fmtPct(c.mean[end]!)} at reset (range ${r(c.lo[end]!)}-${fmtPct(c.hi[end]!)}, from ${c.n} earlier window${c.n === 1 ? '' : 's'})${hit}.`,
-      )
-    }
-    const lin = a.cone ? 'Linear projection' : 'Projection'
-    if (a.projected === undefined) {
-      if (!a.cone) out.push('Projection: too early in the window to tell.')
-    } else if (
-      a.projected >= 100 &&
-      !a.cone &&
-      a.current.elapsed >= WARN_LINEAR_FRACTION * a.lenMs
-    ) {
-      out.push(
-        `Projection: ${fmtLinear(a.projected)} at reset at this rate, so the limit would be hit first.`,
-      )
+    const c = a.cone
+    const end = c ? c.mean.length - 1 : -1
+    if (c && end >= 0) {
+      out.push(`Prediction: ${predictionText(c, a.current.elapsed)}`)
+      out.push(`Recent rate: ${rateText(c.rate, a.kind)}.`)
+      if (a.projected !== undefined) {
+        out.push(`Linear projection: ${fmtLinear(a.projected)} at reset at this rate.`)
+      }
     } else {
-      out.push(`${lin}: ${fmtLinear(a.projected)} at reset at this rate.`)
+      out.push('Projection: too early in the window to tell.')
     }
   }
   if (a.previous.length === 0) {
@@ -532,27 +811,35 @@ export function paneFacts(a: Analysis): PaneFacts {
       note: a.previous.length > 0 ? 'no earlier window at this point' : 'no earlier window yet',
     })
   }
-  const r = (n: number) => String(Math.round(n * 10) / 10)
   const c = a.cone
   const end = c ? c.mean.length - 1 : -1
   let hit = false
   if (c && end >= 0) {
-    hit = c.mean[end]! >= 100
+    hit = c.hit.mean !== undefined || c.mean[end]! >= 100
+    const src = c.n > 0 ? `recent + ${c.n} windows` : 'recent usage'
+    const hm = c.hit.mean
+    rows.push(
+      reachedNow(c, a.current.elapsed)
+        ? { label: 'Prediction', value: 'limit reached', note: src }
+        : {
+            label: 'Prediction',
+            value:
+              hm !== undefined
+                ? `100% in ${fmtDuration(hm - a.current.elapsed)}`
+                : `${fmtPct(c.mean[end]!)} at reset`,
+            note: `range ${hitRange(c, a.current.elapsed) ?? `${r1(c.lo[end]!)}-${fmtPct(c.hi[end]!)}`}, ${src}`,
+          },
+    )
+    const unit = a.kind === 'five_hour' ? 'h' : 'day'
+    const per = a.kind === 'five_hour' ? HOUR : DAY
     rows.push({
-      label: 'Prediction',
-      value: `${fmtPct(c.mean[end]!)} at reset`,
-      note: `range ${r(c.lo[end]!)}-${fmtPct(c.hi[end]!)}, ${c.n} windows`,
+      label: 'Rate',
+      value: `${r1(c.rate.mid * per)} pts/${unit}`,
+      note: `range ${r1(c.rate.lo * per)}-${r1(c.rate.hi * per)}`,
     })
     if (a.projected !== undefined) {
       rows.push({ label: 'Linear', value: `${fmtLinear(a.projected)} at reset` })
     }
-  } else if (a.projected !== undefined) {
-    hit = a.projected >= 100 && a.current.elapsed >= WARN_LINEAR_FRACTION * a.lenMs
-    rows.push({
-      label: 'Prediction',
-      value: `${fmtLinear(a.projected)} at reset`,
-      note: 'linear',
-    })
   } else {
     rows.push({ label: 'Prediction', value: 'too early' })
   }

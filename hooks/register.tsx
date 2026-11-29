@@ -75,6 +75,8 @@ export const register: Register = on => {
     const analysis = analyze(groupWindows(stored, kind), kind, now)
     const hasAny = stored.length > 0
     const facts = hasAny && analysis ? paneFacts(analysis) : undefined
+    const predicted = facts?.rows.find(r => r.label === 'Prediction')?.value
+    const predictionAlt = predicted ? ` Prediction: ${predicted}.` : ''
     const source = analysis ? chartSvg(analysis) : undefined
     // The terminal's table names Svg but draws none of it.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
@@ -106,7 +108,7 @@ export const register: Register = on => {
         {analysis && source && Svg && (analysis.current || analysis.previous.length > 0) && (
           <Svg
             source={source}
-            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window against previous windows, with a faint prediction to the reset.`}
+            alt={`Line chart of ${kind === 'five_hour' ? '5-hour' : '7-day'} usage percent against time since window start, current window against previous windows${analysis.cone ? ', with a shaded prediction band from recent usage to the reset.' : '.'}${predictionAlt}`}
             width={W}
             height={H}
           />

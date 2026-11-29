@@ -1,10 +1,14 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { MAX_SOURCE, chartSvg, thin } from './chart'
+import { H, MAX_SOURCE, W, chartSvg, labelBox, thin, type Box } from './chart'
 import {
   DAY,
   HOUR,
   analyze,
+  buildCone,
+  consumption,
+  forecast,
+  recentRates,
   downsample,
   appendSample,
   MAX_SAMPLES_PER_KEY,
@@ -241,7 +245,8 @@ test('0% windows are left out of the chart, pace and prediction', () => {
   )!
   expect(a.previous.length).toBe(0)
   expect(a.paceDelta).toBe(undefined)
-  expect(a.cone).toBe(undefined)
+  expect(a.history).toBe(undefined)
+  expect(a.cone?.n).toBe(0) // recent usage only
 })
 
 // Earlier windows all stand at 10 after 0.5h; at 3h they stand at `finals`.
@@ -261,20 +266,34 @@ function coneFixture(finals: number[], pct = 10, elapsedH = 1) {
 
 test('cone: mean and standard deviation of the earlier windows', () => {
   const a = coneFixture([20, 30, 40])
+  // the earlier windows alone
+  const h = a.history!
+  expect(h.n).toBe(3)
+  expect(h.xs.length).toBe(25)
+  expect(h.mean[0]).toBe(10)
+  expect(h.lo[0]).toBe(10)
+  expect(h.hi[0]).toBe(10)
+  const hend = h.mean.length - 1
+  // predictions 10+10, 10+20, 10+30 -> mean 30, population sd sqrt(200/3)
+  expect(Math.abs(h.mean[hend]! - 30) < 1e-9).toBe(true)
+  const sd = Math.sqrt(200 / 3)
+  expect(Math.abs(h.hi[hend]! - (30 + sd)) < 1e-9).toBe(true)
+  expect(Math.abs(h.lo[hend]! - (30 - sd)) < 1e-9).toBe(true)
+  // recent usage alone: 10 at 0.5h, read at 1h: rates 0 and 10 per hour, so
+  // mid 5, band [0, 10]/h; 4h left: 30 [10, 50]. Blended 50/50 with the above.
   const c = a.cone!
   expect(c.n).toBe(3)
   expect(c.xs.length).toBe(25)
   expect(c.mean[0]).toBe(10)
-  expect(c.lo[0]).toBe(10)
-  expect(c.hi[0]).toBe(10)
   const end = c.mean.length - 1
-  // predictions 10+10, 10+20, 10+30 -> mean 30, population sd sqrt(200/3)
   expect(Math.abs(c.mean[end]! - 30) < 1e-9).toBe(true)
-  const sd = Math.sqrt(200 / 3)
-  expect(Math.abs(c.hi[end]! - (30 + sd)) < 1e-9).toBe(true)
-  expect(Math.abs(c.lo[end]! - (30 - sd)) < 1e-9).toBe(true)
+  expect(Math.abs(c.lo[end]! - (10 + 30 - sd) / 2) < 1e-9).toBe(true)
+  expect(Math.abs(c.hi[end]! - (50 + 30 + sd) / 2) < 1e-9).toBe(true)
+  expect(Math.abs(c.lo[end]! - 15.918) < 1e-3).toBe(true)
+  expect(Math.abs(c.hi[end]! - 44.082) < 1e-3).toBe(true)
+  expect(c.hit).toEqual({})
   const text = statLines(a).join('\n')
-  expect(text).toMatch(/Prediction: 30% at reset \(range 21\.8-38\.2%, from 3 earlier windows\)\./)
+  expect(text).toMatch(/Prediction: 30% at reset \(range 15\.9-44\.1%\), from recent usage and 3 earlier windows\./)
   expect(text).toMatch(/Linear projection: 50% at reset/)
   const svg = chartSvg(a)!
   expect(svg).toMatch(/stroke-dasharray/)
@@ -293,16 +312,21 @@ test('cone: clamped to [current, 100], limit wording at 100', () => {
   // a spread that dips low never takes the band below the current pct
   const b = coneFixture([10, 40], 50)
   expect(Math.min(...b.cone!.lo) >= 50).toBe(true)
+  expect(Math.min(...b.history!.lo) >= 50).toBe(true)
 })
 
-test('cone: falls back to a dashed linear line without earlier windows', () => {
+test('cone: without earlier windows it is built from recent usage alone', () => {
   const a = coneFixture([])
-  expect(a.cone).toBe(undefined)
+  expect(a.history).toBe(undefined)
+  expect(a.cone?.n).toBe(0)
   expect(a.projected).toBe(50)
-  expect(statLines(a).join('\n')).toMatch(/^Projection: 50% at reset/m)
+  const text = statLines(a).join('\n')
+  expect(text).toMatch(/Prediction: 30% at reset \(range 10-50%\), from recent usage\./)
+  expect(text).toMatch(/^Linear projection: 50% at reset/m)
+  expect(text).toMatch(/^Recent rate: 5 pts\/hour \(range 0-10\)\./m)
   const svg = chartSvg(a)!
   expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/)
-  expect(svg).not.toMatch(/<path[^>]*fill-opacity="0.13"/)
+  expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/)
 })
 
 test('cone: nothing predicted before MIN_PROJECT_MS', () => {
@@ -320,6 +344,7 @@ test('cone: nothing predicted before MIN_PROJECT_MS', () => {
     curStart + 5 * 60_000,
   )!
   expect(a.cone).toBe(undefined)
+  expect(a.history).toBe(undefined)
   expect(a.projected).toBe(undefined)
   expect(chartSvg(a)).not.toMatch(/<path[^>]*stroke-dasharray/)
 })
@@ -514,6 +539,9 @@ test('a huge sample set keeps the chart under the markup limit', () => {
   const svg = chartSvg(a)
   expect(svg === undefined || svg.length <= MAX_SOURCE).toBe(true)
   expect(svg).toBeDefined()
+  // the forecast stays defined over 20000 readings per window
+  expect(a.cone).toBeDefined()
+  expect(a.cone!.xs.length >= 25).toBe(true)
   const pts = a.current!.points
   expect(thin(pts, len).length <= 561).toBe(true)
 })
@@ -618,24 +646,42 @@ function sevenFixture(finals: number[], zeroes = 0) {
 test('7-day: cone drawn from 2+ earlier windows, 0% windows ignored', () => {
   const a = sevenFixture([30, 50], 3)
   expect(a.previous.length).toBe(2)
+  expect(a.history?.n).toBe(2)
+  const hend = a.history!.mean.length - 1
+  expect(Math.abs(a.history!.mean[hend]! - 40) < 1e-9).toBe(true) // 10 + mean(20, 40)
+  expect(Math.abs(a.history!.lo[hend]! - 30) < 1e-9).toBe(true)
+  expect(Math.abs(a.history!.hi[hend]! - 50) < 1e-9).toBe(true)
+  // recent usage ends at 10 [10, 35]: the blend is the average of the two
   expect(a.cone?.n).toBe(2)
   const end = a.cone!.mean.length - 1
-  expect(Math.abs(a.cone!.mean[end]! - 40) < 1e-9).toBe(true) // 10 + mean(20, 40)
+  expect(Math.abs(a.cone!.mean[end]! - 25) < 1e-9).toBe(true)
+  expect(Math.abs(a.cone!.lo[end]! - 20) < 1e-9).toBe(true)
+  expect(Math.abs(a.cone!.hi[end]! - 42.5) < 1e-9).toBe(true)
   const svg = chartSvg(a)!
   expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/)
   expect(svg).toMatch(/>prediction</)
-  expect(paneFacts(a).rows.find(r => r.label === 'Prediction')?.note).toMatch(/2 windows/)
+  expect(paneFacts(a).rows.find(r => r.label === 'Prediction')?.note).toMatch(
+    /range 20-42\.5%, recent \+ 2 windows/,
+  )
 })
 
-test('7-day: fewer than 2 earlier windows draws the dashed linear line', () => {
+test('7-day: fewer than 2 earlier windows still draws a cone from recent usage', () => {
   for (const n of [0, 1]) {
     const a = sevenFixture(n === 0 ? [] : [40])
-    expect(a.cone).toBe(undefined)
+    expect(a.history).toBe(undefined)
+    expect(a.cone?.n).toBe(0)
     expect(a.projected).toBe(35) // 10% after 2 of 7 days
+    // rates per day 0, 0 and 5: ends 10 [10, 35]
+    const end = a.cone!.mean.length - 1
+    expect(a.cone!.mean[end]).toBe(10)
+    expect(a.cone!.lo[end]).toBe(10)
+    expect(Math.abs(a.cone!.hi[end]! - 35) < 1e-9).toBe(true)
     const svg = chartSvg(a)!
     expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/)
-    expect(svg).not.toMatch(/<path[^>]*fill-opacity="0.13"/)
-    expect(paneFacts(a).rows.find(r => r.label === 'Prediction')?.note).toBe('linear')
+    expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/)
+    expect(paneFacts(a).rows.find(r => r.label === 'Prediction')?.note).toBe(
+      'range 10-35%, recent usage',
+    )
   }
 })
 
@@ -711,9 +757,11 @@ test('pane facts: header, rows and at most 5 earlier windows', () => {
   expect(f.current?.pct).toBe('80%')
   expect(f.current?.toReset).toBe('4h 0m')
   expect(f.earlier.length).toBe(5)
-  expect(f.rows.map(r => r.label)).toEqual(['Pace', 'Prediction', 'Linear', 'Warning'])
-  expect(f.rows[3]?.warn).toBe(true)
-  expect(f.rows[1]?.value).toBe('100% at reset')
+  expect(f.rows.map(r => r.label)).toEqual(['Pace', 'Prediction', 'Rate', 'Linear', 'Warning'])
+  const row = (label: string) => f.rows.find(r => r.label === label)
+  expect(row('Warning')?.warn).toBe(true)
+  expect(row('Prediction')?.value).toMatch(/^100% in /)
+  expect(row('Rate')?.value).toMatch(/ pts\/h$/)
   expect(f.rows.every(r => !r.value.endsWith('.'))).toBe(true)
 })
 
@@ -732,6 +780,12 @@ test('the pane lays out header, rows and the earlier list', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      const svg = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
+      expect(svg?.props?.alt).toMatch(/recent usage/)
+      expect(svg?.props?.alt).toMatch(/previous windows, with a shaded/)
+      expect(svg?.props?.alt).not.toMatch(/ {2}|, \./)
+    }
     expect(await ui.find({ type: 'Text', text: /^20%$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Prediction$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Pace$/ })).toBeDefined()
@@ -761,18 +815,22 @@ test('early in a window: no prediction, no warning, no absurd linear figure', ()
   expect(projection(5, 16 * 60_000, 5 * HOUR) !== undefined).toBe(true)
 })
 
-test('linear above 100 reads ">100%"; the warning waits for 25% of the window', () => {
+test('linear above 100 reads ">100%"; the warning follows the prediction cone', () => {
   const len = 7 * DAY
   const start = RESET_B - len
   const at = (ms: number) =>
     analyze(groupWindows([stored('seven_day', RESET_B, [[start + 1000, 40]])], 'seven_day'), 'seven_day', start + ms)!
-  const soon = paneFacts(at(1.5 * DAY)) // 21% of the window
-  expect(soon.rows.find(r => r.label === 'Prediction')?.value).toBe('>100% at reset')
-  expect(soon.rows.some(r => r.warn)).toBe(false)
-  expect(statLines(at(1.5 * DAY)).join('\n')).not.toMatch(/limit would be hit/)
-  const later = paneFacts(at(2 * DAY)) // 28.6%
-  expect(later.rows.some(r => r.warn)).toBe(true)
-  expect(statLines(at(2 * DAY)).join('\n')).toMatch(/>100% at reset.*limit would be hit/)
+  // 40% at 1s, read at 1.5 and 2 days: no use in the last day, so the centre
+  // stays at 40% and there is no warning; only the straight line passes 100.
+  for (const d of [1.5, 2]) {
+    const f = paneFacts(at(d * DAY))
+    expect(f.rows.find(r => r.label === 'Linear')?.value).toBe('>100% at reset')
+    expect(f.rows.find(r => r.label === 'Prediction')?.value).toBe('40% at reset')
+    expect(f.rows.some(r => r.warn)).toBe(false)
+    const text = statLines(at(d * DAY)).join('\n')
+    expect(text).toMatch(/Linear projection: >100% at reset at this rate\./)
+    expect(text).not.toMatch(/limit would be hit/)
+  }
 })
 
 test('an earlier window first seen near 0 after now counts as 0 at this point', () => {
@@ -789,9 +847,10 @@ test('an earlier window first seen near 0 after now counts as 0 at this point', 
     stored('five_hour', RESET_B, [[curStart + 0.5 * HOUR, 10]]),
   ]
   const a = analyze(groupWindows(sw, 'five_hour'), 'five_hour', curStart + HOUR)!
+  expect(a.history?.n).toBe(2)
+  const end = a.history!.mean.length - 1
+  expect(Math.abs(a.history!.mean[end]! - 42) < 1e-9).toBe(true) // 10 + mean(42, 22)
   expect(a.cone?.n).toBe(2)
-  const end = a.cone!.mean.length - 1
-  expect(Math.abs(a.cone!.mean[end]! - 42) < 1e-9).toBe(true) // 10 + mean(42, 22)
 })
 
 test('pace says why it is missing', () => {
@@ -835,4 +894,402 @@ test('the pane mounts on desktop, terminal, vscode and mobile', async ($, on) =>
     expect(await ui.find({ type: 'Text', text: /^Earlier windows$/ })).toBeDefined()
     await ui.unmount()
   }
+})
+
+// Jason's live window, rebuilt: usage dropped to 0 inside the window (31 -> 0
+// at 1.95 days) and stale cached readings (30, 18) followed.
+const near = (a: number, b: number, tol = 1e-3) => Math.abs(a - b) < tol
+const day = (d: number, pct: number) => ({ x: d * DAY, pct })
+const JASON = [
+  day(1.02, 0), day(1.5, 12), day(1.94, 31), day(1.95, 0), day(1.96, 1),
+  day(1.965, 30), day(1.966, 18), day(1.97, 2), day(2.22, 24), day(2.47, 35),
+  day(2.72, 47),
+]
+
+function jasonAnalysis() {
+  const len = 7 * DAY
+  const cur = RESET_B + 100 * DAY
+  const at = (r: number, list: [number, number][]) =>
+    stored('seven_day', r, list.map(([d, p]) => [r - len + d * DAY, p] as [number, number]))
+  const sw: StoredWindow[] = [
+    // started at 0 and has a value at 2.72 days: qualifies
+    at(cur - 2 * len, [[0, 0], [1, 1], [3, 30], [6, 58]]),
+    // first seen at 2.9 days at 20%: says nothing about 2.72 days
+    at(cur - 3 * len, [[2.9, 20], [5, 81]]),
+    at(cur, JASON.map(p => [p.x / DAY, p.pct] as [number, number])),
+  ]
+  return analyze(groupWindows(sw, 'seven_day'), 'seven_day', cur - len + 2.72 * DAY)!
+}
+
+test('Jason reconstruction: usage consumed, rates and hit times', () => {
+  const cons = consumption(JASON, 7 * DAY)
+  expect(near(valueAt(cons, 2.72 * DAY)!, 78)).toBe(true)
+  expect(near(valueAt(cons, 1.94 * DAY)!, 31)).toBe(true)
+  const r = recentRates(cons, 2.72 * DAY, 'seven_day')!
+  // per day: since start (2.72 d) 28.676, 6 h 48, 1 d 66
+  expect(near(r.lo * DAY, 28.676)).toBe(true)
+  expect(near(r.mid * DAY, 48)).toBe(true)
+  expect(near(r.hi * DAY, 66)).toBe(true)
+
+  const a = jasonAnalysis()
+  expect(a.previous.length).toBe(2)
+  expect(a.history).toBe(undefined) // only 1 earlier window qualifies
+  expect(a.cone?.n).toBe(0)
+  const c = a.cone!
+  const end = c.mean.length - 1
+  expect(c.mean[end]).toBe(100)
+  expect(c.lo[end]).toBe(100)
+  expect(c.hi[end]).toBe(100)
+  const el = a.current!.elapsed
+  expect(near((c.hit.mean! - el) / HOUR, 26.5, 0.01)).toBe(true)
+  expect(near((c.hit.hi! - el) / HOUR, 19.273, 0.01)).toBe(true)
+  expect(near((c.hit.lo! - el) / HOUR, 44.357, 0.01)).toBe(true)
+  // the corner of each edge is drawn exactly where it crosses 100
+  expect(c.xs).toContain(c.hit.mean!)
+  const text = statLines(a).join('\n')
+  expect(text).toMatch(/100% in about 1d 2h/)
+  expect(text).toMatch(/\(range 19h 16m-1d 20h\)/)
+  expect(text).toMatch(/from recent usage, so the limit would be hit first/)
+  expect(text).toMatch(/Recent rate: 48 pts\/day \(range 28\.7-66\)\./)
+  const f = paneFacts(a)
+  expect(f.rows.find(r => r.label === 'Prediction')?.value).toBe('100% in 1d 2h')
+  expect(f.rows.find(r => r.label === 'Rate')?.value).toBe('48 pts/day')
+  expect(f.rows.some(r => r.warn)).toBe(true)
+})
+
+test('5-hour steady use: 16 pts/h, a band that narrows toward the reset', () => {
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const run = (n: number, nowH: number) =>
+    analyze(
+      groupWindows(
+        [
+          stored(
+            'five_hour',
+            RESET_B,
+            Array.from({ length: n }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 4 * (i + 1)] as [number, number]),
+          ),
+        ],
+        'five_hour',
+      ),
+      'five_hour',
+      start + nowH * HOUR,
+    )!
+  const a = run(8, 2) // 32% at 2 h
+  const c = a.cone!
+  expect(c.n).toBe(0)
+  expect(near(c.rate.lo * HOUR, 12)).toBe(true)
+  expect(near(c.rate.mid * HOUR, 16)).toBe(true)
+  expect(near(c.rate.hi * HOUR, 20)).toBe(true)
+  const end = c.mean.length - 1
+  expect(near(c.mean[end]!, 80)).toBe(true)
+  expect(near(c.lo[end]!, 68)).toBe(true)
+  expect(near(c.hi[end]!, 92)).toBe(true)
+  expect(c.hit).toEqual({})
+  expect(statLines(a).join('\n')).toMatch(/Prediction: 80% at reset \(range 68-92%\), from recent usage\./)
+  expect(statLines(a).join('\n')).toMatch(/Recent rate: 16 pts\/hour \(range 12-20\)\./)
+  expect(paneFacts(a).rows.find(r => r.label === 'Rate')?.note).toBe('range 12-20')
+  expect(paneFacts(a).rows.some(r => r.warn)).toBe(false)
+  // the same use read at 4 h: the band is 8 wide at the reset instead of 24
+  const b = run(16, 4).cone!
+  const bend = b.mean.length - 1
+  expect(near(b.mean[bend]!, 80)).toBe(true)
+  expect(near(b.lo[bend]!, 76)).toBe(true)
+  expect(near(b.hi[bend]!, 84)).toBe(true)
+  expect(b.hi[bend]! - b.lo[bend]! < c.hi[end]! - c.lo[end]!).toBe(true)
+  // zero width now, widest at the reset
+  expect(c.hi[0]! - c.lo[0]!).toBe(0)
+})
+
+test('a stale low reading is not a reset; a real drop is', () => {
+  const len = 7 * DAY
+  const m = 60_000
+  const stale = [day(2, 40), { x: 2 * DAY + 5 * m, pct: 41 }, { x: 2 * DAY + 10 * m, pct: 0 }, { x: 2 * DAY + 15 * m, pct: 42 }]
+  expect(near(consumption(stale, len).at(-1)!.pct, 42)).toBe(true)
+  // 40 -> 0 -> 1 -> 2: a real reset inside the window; usage before it stays
+  const real = [day(2, 40), { x: 2 * DAY + 5 * m, pct: 0 }, { x: 2 * DAY + 10 * m, pct: 1 }, { x: 2 * DAY + 15 * m, pct: 2 }]
+  expect(near(consumption(real, len).at(-1)!.pct, 42)).toBe(true)
+  // a window that only rises consumes what it reads
+  expect(near(consumption([day(1, 10), day(2, 25)], len).at(-1)!.pct, 25)).toBe(true)
+  expect(consumption([], len)).toEqual([{ x: 0, pct: 0 }])
+})
+
+test('forecast: edges', () => {
+  const len = 7 * DAY
+  // already at the limit: it is hit now
+  const full = forecast(100, 2 * DAY, len, 'seven_day', [day(1, 100)], [])!
+  expect(full.hit.mean).toBe(2 * DAY)
+  expect(full.mean.every(v => v === 100)).toBe(true)
+  // no use at all: a flat cone at the current pct with no hit
+  const flat = forecast(10, 2 * DAY, len, 'seven_day', [{ x: 0, pct: 10 }], [])!
+  expect(flat.rate).toEqual({ lo: 0, mid: 0, hi: 0 })
+  expect(flat.mean.every(v => v === 10)).toBe(true)
+  expect(flat.lo.every(v => v === 10)).toBe(true)
+  expect(flat.hi.every(v => v === 10)).toBe(true)
+  expect(flat.hit).toEqual({})
+  // too early, an unknown kind, no time elapsed
+  expect(forecast(10, HOUR, len, 'seven_day', [day(0.01, 10)], [])).toBe(undefined)
+  expect(forecast(10, 2 * DAY, len, 'weekly', [day(1, 10)], [])).toBe(undefined)
+  expect(recentRates([{ x: 0, pct: 0 }], 0, 'seven_day')).toBe(undefined)
+  // the old maths on its own, with one earlier window: nothing
+  expect(buildCone(10, 2 * DAY, len, [{ points: [day(1, 5), day(4, 30)], peak: 30 }])).toBe(undefined)
+})
+
+test('reset or stale: judged by what the next reading does, not by the clock', () => {
+  const len = 7 * DAY
+  const m = 60_000
+  // 40, a stale 0, then 42 only 90 minutes later: still not a reset
+  const gap = [day(2, 40), { x: 2 * DAY + 5 * m, pct: 0 }, { x: 2 * DAY + 90 * m, pct: 42 }]
+  expect(near(consumption(gap, len).at(-1)!.pct, 42)).toBe(true)
+  // 40, a real reset, then a quick climb to 15: 40 + 15
+  const quick = [day(2, 40), { x: 2 * DAY + 5 * m, pct: 0 }, { x: 2 * DAY + 20 * m, pct: 15 }]
+  expect(near(consumption(quick, len).at(-1)!.pct, 55)).toBe(true)
+})
+
+test('reset or stale: a stale low, a recovery, then a real reset', () => {
+  const len = 7 * DAY
+  const at = (list: [number, number][]) => list.map(([mn, pct]) => ({ x: 2 * DAY + mn * 60_000, pct }))
+  // 31, a stale 0, back at 31, then a real reset to 2 and a rise to 5: 31 + 5
+  const back = at([[0, 31], [5, 0], [8, 31], [12, 2], [60, 5]])
+  expect(near(consumption(back, len).at(-1)!.pct, 36)).toBe(true)
+  // two stale lows in a row, then 42 well after: no reset
+  const twice = at([[0, 40], [5, 0], [6, 1], [90, 42]])
+  expect(near(consumption(twice, len).at(-1)!.pct, 42)).toBe(true)
+  // a real reset whose stale copies include the pre-drop 31 itself: still a
+  // reset, as the lowest of the copies (18) is below 31
+  const copies = JASON.map(p => (p.pct === 30 ? { ...p, pct: 31 } : p))
+  expect(near(valueAt(consumption(copies, len), 2.72 * DAY)!, 78)).toBe(true)
+})
+
+test('an earlier window with a reset inside it predicts the usage, not a fall', () => {
+  const len = 5 * HOUR
+  const curStart = RESET_B - len
+  const at = (i: number, list: [number, number][]) => {
+    const r = RESET_A - i * len
+    return stored('five_hour', r, list.map(([h, p]) => [r - len + h * HOUR, p] as [number, number]))
+  }
+  const sw = [
+    at(2, [[0.5, 10], [3, 30]]), // +20 after 1 h
+    // 30 -> 0 at 1.6 h: 20 used before the reset, 11 after it: +31
+    at(1, [[0.5, 10], [1.5, 30], [1.6, 0], [1.7, 1], [3, 11]]),
+    stored('five_hour', RESET_B, [[curStart + 0.5 * HOUR, 10]]),
+  ]
+  const a = analyze(groupWindows(sw, 'five_hour'), 'five_hour', curStart + HOUR)!
+  expect(near(a.history!.mean.at(-1)!, 10 + (20 + 31) / 2)).toBe(true)
+  // recent usage ends at 30; the blend is the average of the two
+  expect(near(a.cone!.mean.at(-1)!, (30 + 35.5) / 2)).toBe(true)
+})
+
+test('a reset taken while idle (no reading just before it) still counts', () => {
+  const len = 7 * DAY
+  // 40 at day 1, idle, 0 at day 2, then +4 pts an hour for 6 h: 40 + 24
+  const pts = [day(1, 40), day(2, 0)]
+  for (let h = 1; h <= 6; h++) pts.push({ x: 2 * DAY + h * HOUR, pct: 4 * h })
+  const now = 2.25 * DAY
+  const cons = consumption(pts, len)
+  expect(near(valueAt(cons, now)!, 64)).toBe(true)
+  // per day: 6 h 24/0.25 = 96, 1 d 24, since start 64/2.25 = 28.444
+  const r = recentRates(cons, now, 'seven_day')!
+  expect(near(r.mid * DAY, 64 / 2.25)).toBe(true)
+  expect(near(r.lo * DAY, 0.75 * (64 / 2.25))).toBe(true)
+  expect(near(r.hi * DAY, 96)).toBe(true)
+  // 76 points to go from 24%
+  const f = forecast(24, now, len, 'seven_day', pts, [])!
+  expect(near((f.hit.mean! - now) / HOUR, (76 / (64 / 2.25)) * 24)).toBe(true)
+  expect(near((f.hit.hi! - now) / HOUR, 19)).toBe(true)
+  expect(near((f.hit.lo! - now) / HOUR, (76 / (0.75 * (64 / 2.25))) * 24)).toBe(true)
+  // the same gap, but the readings climb back to 42: a stale low, no reset
+  expect(near(consumption([day(1, 40), day(2, 0), day(2.1, 42)], len).at(-1)!.pct, 42)).toBe(true)
+})
+
+test('a window first seen late spreads its first reading over the time before it', () => {
+  const len = 7 * DAY
+  // first seen at 20% at 2.9 d, 21% at 3 d: none of the 20 belongs to the last 6 h
+  const pts = [day(2.9, 20), day(3, 21)]
+  const r = recentRates(consumption(pts, len), 3 * DAY, 'seven_day')!
+  // per day: 6 h (21 - 20 * 2.75 / 2.9) / 0.25, 1 d 21 - 20 * 2 / 2.9, since start 7
+  const r6 = (21 - (20 * 2.75) / 2.9) / 0.25
+  const r24 = 21 - (20 * 2) / 2.9
+  expect(near(r.mid * DAY, r24)).toBe(true)
+  expect(near(r.lo * DAY, 0.75 * r24)).toBe(true)
+  expect(near(r.hi * DAY, Math.max(r6, 1.25 * r24))).toBe(true)
+  // about 50% at reset: no false hit
+  expect(forecast(21, 3 * DAY, len, 'seven_day', pts, [])!.hit).toEqual({})
+})
+
+test('at 100% the prediction says the limit is reached', () => {
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const a = analyze(
+    groupWindows([stored('five_hour', RESET_B, [[start + HOUR, 100]])], 'five_hour'),
+    'five_hour',
+    start + 2 * HOUR,
+  )!
+  const text = statLines(a).join('\n')
+  expect(text).toMatch(/Prediction: the limit is already reached, from recent usage\./)
+  expect(text).not.toMatch(/in about 0m/)
+  expect(chartSvg(a)).not.toMatch(/in ~0m/)
+  expect(chartSvg(a)).toMatch(/>limit reached</)
+  const f = paneFacts(a)
+  expect(f.rows.find(r => r.label === 'Prediction')?.value).toBe('limit reached')
+  expect(f.rows.some(r => r.warn)).toBe(true)
+})
+
+test('the warning follows the same hit as the prediction text', () => {
+  const a = jasonAnalysis()
+  expect(a.cone!.hit.mean).toBeDefined()
+  expect(paneFacts(a).rows.some(r => r.warn)).toBe(true)
+  expect(statLines(a).join('\n')).toMatch(/limit would be hit first/)
+  const b = coneFixture([20, 30, 40])
+  expect(b.cone!.hit.mean).toBe(undefined)
+  expect(paneFacts(b).rows.some(r => r.warn)).toBe(false)
+  expect(statLines(b).join('\n')).not.toMatch(/limit would be hit/)
+})
+
+test('chart: Jason reconstruction draws the cone, edges, hit marker and legend', () => {
+  const svg = chartSvg(jasonAnalysis())!
+  expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/) // band
+  expect(svg.match(/<path[^>]*stroke-opacity="0.3" stroke-width="1"/g)?.length).toBe(2) // edges
+  expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/) // dashed centre
+  expect(svg).toMatch(/<circle[^>]*r="3" fill="#2f81f7"/) // hit marker
+  expect(svg).toMatch(/>100% in ~1d 2h</)
+  expect(svg).toMatch(/<rect[^>]*fill-opacity="0.13"/) // legend swatch
+  expect(svg).toMatch(/>prediction</)
+  expect(svg.length).toBeLessThanOrEqual(MAX_SOURCE)
+})
+
+// Chart labels, read back from the markup: text boxes, the hit marker, the
+// last-window dot and the band's y-range over an x-span (from the band path).
+function chartLabels(svg: string) {
+  const labels = [...svg.matchAll(/<text x="([\d.-]+)" y="([\d.-]+)" text-anchor="(start|end)"[^>]*>([^<]*)<\/text>/g)]
+    .map(m => ({ x: Number(m[1]), y: Number(m[2]), anchor: m[3] as 'start' | 'end', text: m[4]! }))
+  const hit = labels.find(l => /^100% in|^limit reached$/.test(l.text))
+  const last = labels.find(l => l.text.startsWith('last window last seen'))
+  const circle = (fill: string) => {
+    const m = svg.match(new RegExp(`<circle cx="([\\d.]+)" cy="([\\d.]+)" r="3" fill="${fill}"/>`))
+    return m ? { x: Number(m[1]), y: Number(m[2]) } : undefined
+  }
+  const d = svg.match(/<path d="M([^"]*)Z" fill="#2f81f7" fill-opacity="0.13"/)?.[1]
+  const pts = d ? d.split('L').map(s => s.split(' ').map(Number) as [number, number]) : []
+  const n = pts.length / 2
+  const top = pts.slice(0, n)
+  const bottom = pts.slice(n).reverse()
+  const yAt = (edge: [number, number][], x: number) => {
+    for (let i = 1; i < edge.length; i++) {
+      const [xa, ya] = edge[i - 1]!
+      const [xb, yb] = edge[i]!
+      if (x >= xa && x <= xb) return xb > xa ? ya + ((x - xa) / (xb - xa)) * (yb - ya) : ya
+    }
+    return undefined
+  }
+  // y-range of the band over [x0, x1], sampled every pixel
+  const band = (x0: number, x1: number) => {
+    let lo = Infinity
+    let hi = -Infinity
+    for (let x = x0; ; x = Math.min(x + 1, x1)) {
+      const t = yAt(top, x)
+      const b = yAt(bottom, x)
+      if (t !== undefined && b !== undefined) {
+        lo = Math.min(lo, t)
+        hi = Math.max(hi, b)
+      }
+      if (x >= x1) break
+    }
+    return lo <= hi ? { y0: lo, y1: hi } : undefined
+  }
+  return { hit, last, marker: circle('#2f81f7'), dot: circle('#9aa0a8'), band }
+}
+
+function checkLabels(svg: string) {
+  const { hit, last, marker, band } = chartLabels(svg)
+  const boxes = [hit, last].filter(l => l !== undefined).map(labelBox)
+  for (const b of boxes) {
+    expect(b.x0 >= 38 && b.x1 <= W && b.y0 >= 0 && b.y1 <= H).toBe(true)
+  }
+  if (boxes.length === 2) {
+    const [p, q] = boxes as [Box, Box]
+    expect(p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1).toBe(false)
+  }
+  if (hit) {
+    // beside its marker, within about 20 px of the 100% line
+    expect(Math.abs(hit.y - marker!.y) <= 20).toBe(true)
+    expect(near(Math.abs(hit.x - marker!.x), 6, 0.11)).toBe(true)
+  }
+  if (last) {
+    const b = labelBox(last)
+    const r = band(b.x0, b.x1)
+    expect(r !== undefined && b.y0 < r.y1 && r.y0 < b.y1).toBe(false)
+  }
+  return { hit, last }
+}
+
+test('chart labels: a late hit sits by its marker and the last-window label clears the band', () => {
+  const len = 7 * DAY
+  const cur = RESET_B + 100 * DAY
+  const at = (r: number, list: [number, number][]) =>
+    stored('seven_day', r, list.map(([d, p]) => [r - len + d * DAY, p] as [number, number]))
+  const mk = (prev: [number, number][][], now: [number, number][], nowD: number) =>
+    analyze(
+      groupWindows([...prev.map((p, i) => at(cur - (prev.length - i) * len, p)), at(cur, now)], 'seven_day'),
+      'seven_day',
+      cur - len + nowD * DAY,
+    )!
+  // earlier windows end near 90; the current one reaches 100 late in the window
+  const late = mk(
+    [[[0, 0], [3.5, 45], [6.9, 90]], [[0, 0], [3.5, 44], [6.9, 89]], [[0, 0], [3.5, 46], [6.9, 91]]],
+    [[0, 0], [1, 17], [2, 34], [3, 50.4]],
+    3,
+  )
+  expect(late.cone!.hit.mean! > 6 * DAY).toBe(true)
+  const s = checkLabels(chartSvg(late)!)
+  expect(s.hit?.text).toMatch(/^100% in ~/)
+  expect(s.last).toBeDefined()
+  // Jason's window: hit mid-window, the last-window label well away from it
+  const j = checkLabels(chartSvg(jasonAnalysis())!)
+  expect(j.hit?.text).toBe('100% in ~1d 2h')
+  expect(j.last).toBeDefined()
+  // at 100%: "limit reached" by the marker too
+  const full = mk([[[0, 0], [3.5, 40], [6.9, 80]], [[0, 0], [3.5, 45], [6.9, 85]]], [[0, 0], [2, 50], [4, 90], [4.5, 100]], 4.5)
+  expect(checkLabels(chartSvg(full)!).hit?.text).toBe('limit reached')
+})
+
+test('chart labels: the last-window label moves off a band that covers its dot', () => {
+  const len = 5 * HOUR
+  const curStart = RESET_B - len
+  const sw: StoredWindow[] = [20, 25, 30].map((f, i) => {
+    const r = RESET_A - (3 - i) * len
+    return stored('five_hour', r, [[r - len + 0.5 * HOUR, 10], [r - len + 3 * HOUR, f]])
+  })
+  sw.push(stored('five_hour', RESET_B, [[curStart + 0.5 * HOUR, 10], [curStart + HOUR, 12]]))
+  const a = analyze(groupWindows(sw, 'five_hour'), 'five_hour', curStart + HOUR)!
+  const svg = chartSvg(a)!
+  const { last, dot, band } = chartLabels(svg)
+  // the band covers the spot just above the dot, where the label used to go
+  const above = labelBox({ ...last!, y: dot!.y - 6 })
+  const r = band(above.x0, above.x1)!
+  expect(above.y0 < r.y1 && r.y0 < above.y1).toBe(true)
+  checkLabels(svg)
+  // still near its dot
+  expect(Math.abs(last!.y - dot!.y) <= 30).toBe(true)
+})
+
+test('chart: no hit draws the cone without a marker; a one-x cone draws no line', () => {
+  const len = 5 * HOUR
+  const start = RESET_B - len
+  const pts = Array.from({ length: 8 }, (_, i) => [start + 0.25 * (i + 1) * HOUR, 4 * (i + 1)] as [number, number])
+  const a = analyze(groupWindows([stored('five_hour', RESET_B, pts)], 'five_hour'), 'five_hour', start + 2 * HOUR)!
+  const svg = chartSvg(a)!
+  expect(svg).toMatch(/<path[^>]*fill-opacity="0.13"/)
+  expect(svg).toMatch(/<path[^>]*stroke-dasharray="5 4"/)
+  expect(svg).toMatch(/>prediction</)
+  expect(svg).not.toMatch(/100% in ~/)
+  expect(svg).not.toMatch(/stroke-dasharray="1 3"/)
+  // exactly one dashed path: the centre, and no straight-line fallback
+  expect(svg.match(/<path[^>]*stroke-dasharray/g)?.length).toBe(1)
+  // a cone with a single x (nothing left to predict) draws no band, line or legend
+  const one = { ...a, cone: { ...a.cone!, xs: [a.cone!.xs[0]!], mean: [1], lo: [1], hi: [1], hit: {} } }
+  const s = chartSvg(one)!
+  expect(s).not.toMatch(/<path[^>]*stroke-dasharray/)
+  expect(s).not.toMatch(/fill-opacity="0.13"/)
+  expect(s).not.toMatch(/>prediction</)
 })

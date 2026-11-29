@@ -3,6 +3,7 @@ import {
   CHART_PREVIOUS,
   DAY,
   HOUR,
+  fmtDuration,
   fmtPct,
   type Analysis,
   type Point,
@@ -61,6 +62,59 @@ function stepPath(
   return d
 }
 
+// Label placement: rough boxes for 11 px sans-serif text, enough to keep
+// labels off the band and off each other.
+export const CHAR_W = 6.2
+const ASCENT = 9
+const DESCENT = 3
+export type Box = { x0: number; x1: number; y0: number; y1: number }
+export type Label = { x: number; y: number; anchor: 'start' | 'end'; text: string }
+
+export function labelBox(l: Label): Box {
+  const w = l.text.length * CHAR_W
+  const x0 = l.anchor === 'start' ? l.x : l.x - w
+  return { x0, x1: x0 + w, y0: l.y - ASCENT, y1: l.y + DESCENT }
+}
+
+const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+
+// The band's y-range (pixels) over [x0, x1], as a box; undefined when the
+// band is not there. Edges are straight between vertices, so the extremes
+// are at the span's ends or at a vertex inside it.
+function bandBox(xs: number[], top: number[], bottom: number[], x0: number, x1: number): Box | undefined {
+  if (xs.length < 2) return undefined
+  const a = Math.max(x0, xs[0]!)
+  const b = Math.min(x1, xs[xs.length - 1]!)
+  if (a > b) return undefined
+  const at = (v: number[], x: number) => {
+    let i = 1
+    while (i < xs.length - 1 && xs[i]! < x) i++
+    const xa = xs[i - 1]!
+    const xb = xs[i]!
+    const t = xb > xa ? (x - xa) / (xb - xa) : 0
+    return v[i - 1]! + t * (v[i]! - v[i - 1]!)
+  }
+  const cols = [a, b, ...xs.filter(x => x > a && x < b)]
+  return {
+    x0: a,
+    x1: b,
+    y0: Math.min(...cols.map(x => at(top, x))),
+    y1: Math.max(...cols.map(x => at(bottom, x))),
+  }
+}
+
+// The first label that is inside its area and clear of every obstacle; then
+// the first clear of the hard obstacles only; then the first candidate.
+type Clash = (b: Box) => boolean
+function pick(cands: { l: Label; area: Box }[], hard: Clash, soft: Clash): Label {
+  const inside = (b: Box, r: Box) => b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1
+  const fits = (c: { l: Label; area: Box }) => inside(labelBox(c.l), c.area) && !hard(labelBox(c.l))
+  return (cands.find(c => fits(c) && !soft(labelBox(c.l))) ?? cands.find(fits) ?? cands[0]!).l
+}
+
+const textOf = (l: Label) =>
+  `<text x="${num(l.x)}" y="${num(l.y)}" text-anchor="${l.anchor}" fill="${GRID}">${l.text}</text>`
+
 // Undefined when the markup would pass the engine's limit.
 export function chartSvg(a: Analysis): string | undefined {
   const lenMs = a.lenMs
@@ -99,29 +153,85 @@ export function chartSvg(a: Analysis): string | undefined {
   }
   const newest = prev[0]
   if (newest && newest.points.length > 0) {
-    const y = py(newest.final)
-    parts.push(
-      `<circle cx="${num(px(lenMs))}" cy="${num(y)}" r="3" fill="${PREV}"/>`,
-      `<text x="${num(px(lenMs) - 6)}" y="${num(y - 6)}" text-anchor="end" fill="${GRID}">last window last seen ${fmtPct(newest.final)}</text>`,
-    )
+    parts.push(`<circle cx="${num(px(lenMs))}" cy="${num(py(newest.final))}" r="3" fill="${PREV}"/>`)
+  }
+  const plot: Box = { x0: L, x1: W - R, y0: T, y1: H - B }
+  const labels: Label[] = []
+  let bandOver: (x0: number, x1: number) => Box | undefined = () => undefined
+  const bandClash: Clash = b => {
+    const r = bandOver(b.x0, b.x1)
+    return r !== undefined && overlaps(b, r)
   }
   const cur = a.current
-  // Prediction: faint band and dashed centre from now to the reset.
-  if (cur && cur.points.length > 0) {
-    const c = a.cone
-    if (c && c.xs.length > 1) {
-      const top = c.xs.map((x, i) => `${num(px(x))} ${num(py(c.hi[i]!))}`)
-      const bottom = c.xs.map((x, i) => `${num(px(x))} ${num(py(c.lo[i]!))}`).reverse()
-      const centre = c.xs.map((x, i) => `${num(px(x))} ${num(py(c.mean[i]!))}`)
+  // Prediction: shaded band, thin edges and a dashed centre from now to the
+  // reset. A cone with a single x (nothing left to predict) draws nothing.
+  const c = cur && cur.points.length > 0 && a.cone && a.cone.xs.length > 1 ? a.cone : undefined
+  if (c) {
+    const line = (v: number[]) => c.xs.map((x, i) => `${num(px(x))} ${num(py(v[i]!))}`)
+    const top = line(c.hi)
+    const bottom = line(c.lo)
+    const centre = line(c.mean)
+    parts.push(
+      `<path d="M${top.join('L')}L${[...bottom].reverse().join('L')}Z" fill="${CURRENT}" fill-opacity="0.13" stroke="none"/>`,
+      `<path d="M${top.join('L')}" fill="none" stroke="${CURRENT}" stroke-opacity="0.3" stroke-width="1"/>`,
+      `<path d="M${bottom.join('L')}" fill="none" stroke="${CURRENT}" stroke-opacity="0.3" stroke-width="1"/>`,
+      `<path d="M${centre.join('L')}" fill="none" stroke="${CURRENT}" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="5 4"/>`,
+    )
+    const bxs = c.xs.map(px)
+    const btop = c.hi.map(py)
+    const bbottom = c.lo.map(py)
+    bandOver = (x0, x1) => bandBox(bxs, btop, bbottom, x0, x1)
+    const hit = c.hit.mean
+    if (hit !== undefined && cur) {
+      const hx = px(hit)
+      const y100 = py(100)
+      const text = hit <= cur.elapsed ? 'limit reached' : `100% in ~${fmtDuration(hit - cur.elapsed)}`
       parts.push(
-        `<path d="M${top.join('L')}L${bottom.join('L')}Z" fill="${CURRENT}" fill-opacity="0.13" stroke="none"/>`,
-        `<path d="M${centre.join('L')}" fill="none" stroke="${CURRENT}" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="5 4"/>`,
+        `<line x1="${num(hx)}" x2="${num(hx)}" y1="${num(y100)}" y2="${H - B}" stroke="${CURRENT}" stroke-opacity="0.4" stroke-dasharray="1 3"/>`,
+        `<circle cx="${num(hx)}" cy="${num(y100)}" r="3" fill="${CURRENT}"/>`,
       )
-    } else if (a.projected !== undefined) {
-      parts.push(
-        `<path d="M${num(px(cur.elapsed))} ${num(py(cur.pct))}L${num(px(lenMs))} ${num(py(a.projected))}" fill="none" stroke="${CURRENT}" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="5 4"/>`,
+      // Beside the marker, just under the 100% line, on whichever side fits;
+      // just over the line (clear of the legend) when the band is under it
+      // on both sides.
+      const top: Box = { x0: L, x1: W - R, y0: 0, y1: T }
+      const legend: Box = { x0: L, x1: L + 292, y0: 0, y1: 16 }
+      const at = (dx: number, y: number, area: Box) => ({
+        l: { x: hx + dx, y, anchor: dx > 0 ? 'start' : 'end', text } as Label,
+        area,
+      })
+      const below = y100 + 14
+      const above = y100 - 5
+      labels.push(
+        pick(
+          [at(6, below, plot), at(-6, below, plot), at(6, above, top), at(-6, above, top)],
+          b => overlaps(b, legend),
+          bandClash,
+        ),
       )
     }
+  }
+  // Last window's final value: above or below its dot, else just past the
+  // nearest obstacle (band or hit label), the nearest clear spot first.
+  if (newest && newest.points.length > 0) {
+    const y = py(newest.final)
+    const x = px(lenMs) - 6
+    const text = `last window last seen ${fmtPct(newest.final)}`
+    // other labels, with a 2 px gap kept around them
+    const others = labels.map(labelBox).map(o => ({ x0: o.x0 - 2, x1: o.x1 + 2, y0: o.y0 - 2, y1: o.y1 + 2 }))
+    const span = labelBox({ x, y, anchor: 'end', text })
+    const band = bandOver(span.x0, span.x1)
+    const edges = [...others, ...(band ? [band] : [])]
+      .flatMap(o => [o.y0 - DESCENT - 1, o.y1 + ASCENT + 1])
+      .concat(T + ASCENT, H - B - DESCENT)
+      .sort((p, q) => Math.abs(p - 3 - y) - Math.abs(q - 3 - y))
+    const ys = [y - 6, y + 14, ...edges]
+    labels.push(
+      pick(
+        ys.map(ly => ({ l: { x, y: ly, anchor: 'end', text } as Label, area: plot })),
+        b => others.some(o => overlaps(b, o)),
+        bandClash,
+      ),
+    )
   }
   if (cur && cur.points.length > 0) {
     parts.push(
@@ -132,17 +242,17 @@ export function chartSvg(a: Analysis): string | undefined {
       `<circle cx="${num(px(Math.max(lastPoint.x, cur.elapsed)))}" cy="${num(py(lastPoint.pct))}" r="4" fill="${CURRENT}"/>`,
     )
   }
+  parts.push(...labels.map(textOf))
   // Legend.
-  const predicted =
-    !!cur && cur.points.length > 0 && (!!a.cone || a.projected !== undefined)
   parts.push(
     `<line x1="${L}" x2="${L + 18}" y1="10" y2="10" stroke="${CURRENT}" stroke-width="3"/>`,
     `<text x="${L + 24}" y="14" fill="${GRID}">current</text>`,
     `<line x1="${L + 82}" x2="${L + 100}" y1="10" y2="10" stroke="${PREV}" stroke-width="1.5"/>`,
     `<text x="${L + 106}" y="14" fill="${GRID}">previous windows</text>`,
   )
-  if (predicted) {
+  if (c) {
     parts.push(
+      `<rect x="${L + 206}" y="5" width="18" height="10" fill="${CURRENT}" fill-opacity="0.13"/>`,
       `<line x1="${L + 206}" x2="${L + 224}" y1="10" y2="10" stroke="${CURRENT}" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="5 4"/>`,
       `<text x="${L + 230}" y="14" fill="${GRID}">prediction</text>`,
     )
