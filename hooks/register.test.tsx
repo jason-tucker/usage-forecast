@@ -23,10 +23,12 @@ import {
   projection,
   statLines,
   paneFacts,
+  hitX,
   valueAt,
   type StoredWindow,
 } from './model'
 import { compactPast, loadAll, recordSamples, type Dollar } from './store'
+import { readSettings } from './settings'
 
 const RESET_A = Date.parse('2026-11-14T12:00:00.000Z')
 const RESET_B = RESET_A + 5 * HOUR
@@ -1828,4 +1830,219 @@ test('compaction keeps same-time samples of different keys', async () => {
   await compactPast($2, RESET_A + HOUR)
   const m2 = (await $2.store.get(`w:five_hour:${RESET_A}:merged`)) as StoredWindow
   expect(m2.s.map(x => x.pct)).toEqual([10, 20, 25])
+})
+
+test('readSettings: defaults, mapping, and bad values fall back', () => {
+  expect(readSettings({})).toEqual({
+    showButton: true,
+    defaultWindow: 'five_hour',
+    showPrediction: true,
+    showEarlier: true,
+    warnAt: 100,
+  })
+  expect(readSettings(undefined).warnAt).toBe(100)
+  expect(
+    readSettings({ showButton: false, defaultWindow: '7-day', showPrediction: false, showEarlier: false, warnAt: 80 }),
+  ).toEqual({
+    showButton: false,
+    defaultWindow: 'seven_day',
+    showPrediction: false,
+    showEarlier: false,
+    warnAt: 80,
+  })
+  // out of range: clamped to 50..100
+  expect(readSettings({ warnAt: 10 }).warnAt).toBe(50)
+  expect(readSettings({ warnAt: 250 }).warnAt).toBe(100)
+  expect(readSettings({ warnAt: 72.5 }).warnAt).toBe(72.5)
+  // wrong types: the default
+  expect(readSettings({ warnAt: '80' }).warnAt).toBe(100)
+  expect(readSettings({ warnAt: Number.NaN }).warnAt).toBe(100)
+  expect(readSettings({ warnAt: Infinity }).warnAt).toBe(100)
+  const bad = readSettings({
+    showButton: 'no',
+    showPrediction: 0,
+    showEarlier: ['x'],
+    defaultWindow: 'month',
+  })
+  expect(bad.showButton).toBe(true)
+  expect(bad.showPrediction).toBe(true)
+  expect(bad.showEarlier).toBe(true)
+  expect(bad.defaultWindow).toBe('five_hour')
+})
+
+// Four earlier windows (rising to 90) and a current one: a prediction and
+// faint earlier lines are both drawn.
+function settingsFixture() {
+  const len = 5 * HOUR
+  const sw: StoredWindow[] = []
+  for (let i = 0; i < 4; i++) {
+    const r = RESET_A - (4 - i) * len
+    sw.push(stored('five_hour', r, [[r - len + 0.5 * HOUR, 10], [r - len + 3 * HOUR, 90]]))
+  }
+  sw.push(stored('five_hour', RESET_B, [[RESET_B - len + 0.5 * HOUR, 40], [RESET_B - len + HOUR, 45]]))
+  return analyze(groupWindows(sw, 'five_hour'), 'five_hour', RESET_B - len + 1.2 * HOUR)!
+}
+
+test('chart options: cone off leaves out the prediction; earlier off the earlier windows', () => {
+  const a = settingsFixture()
+  const full = chartSvg(a)!
+  expect(full).toMatch(/>prediction</)
+  expect(full).toMatch(/fill-opacity="0.13"/)
+  expect(full).toMatch(/stroke-dasharray="5 4"/)
+  expect(full).toMatch(/>previous windows</)
+  expect(full).toMatch(/<path[^>]*stroke="#9aa0a8"/)
+  expect(chartSvg(a, {})).toBe(full)
+
+  const noCone = chartSvg(a, { cone: false })!
+  expect(noCone).not.toMatch(/>prediction</)
+  expect(noCone).not.toMatch(/fill-opacity="0.13"/)
+  expect(noCone).not.toMatch(/stroke-dasharray="5 4"/)
+  expect(noCone).not.toMatch(/% in ~/)
+  expect(noCone).toMatch(/>previous windows</)
+
+  const noEarlier = chartSvg(a, { earlier: false })!
+  expect(noEarlier).not.toMatch(/>previous windows</)
+  expect(noEarlier).not.toMatch(/<path[^>]*stroke="#9aa0a8"/)
+  expect(noEarlier).not.toMatch(/<circle[^>]*fill="#9aa0a8"/)
+  expect(noEarlier).not.toMatch(/last window ended/)
+  expect(noEarlier).toMatch(/>prediction</)
+})
+
+test('warnAt: the warning fires at the chosen level, not only at 100', () => {
+  const a = fiveHour([[60, 30], [150, 50]])
+  const end = a.cone!.mean.length - 1
+  expect(a.cone!.mean[end]).toBeGreaterThan(83)
+  expect(a.cone!.mean[end]).toBeLessThan(84)
+  const warn = (f: ReturnType<typeof paneFacts>) => f.rows.find(r => r.label === 'Warning')
+  expect(warn(paneFacts(a))).toBe(undefined)
+  expect(warn(paneFacts(a, { warnAt: 100 }))).toBe(undefined)
+  expect(warn(paneFacts(a, { warnAt: 90 }))).toBe(undefined)
+  const w = warn(paneFacts(a, { warnAt: 80 }))!
+  expect(w.warn).toBe(true)
+  expect(w.value).toBe('Over 80% before reset')
+  expect(w.note).toMatch(/^about 80% in \d/)
+  // the level met only at the reset itself
+  const atEnd = warn(paneFacts(a, { warnAt: a.cone!.mean[end]! }))!
+  expect(atEnd.value).toMatch(/^Over 83\.\d% before reset$/)
+  expect(atEnd.note).toMatch(/^about 83\.\d% at reset$/)
+  // reaching the limit itself still reads as the limit
+  const hit = fiveHour([[60, 40], [170, 70]])
+  expect(warn(paneFacts(hit, { warnAt: 80 }))?.value).toBe('Limit hit before reset')
+})
+
+test('hitX: crossing a level below 100', () => {
+  expect(hitX([0, 10, 20], [50, 70, 90], 80)).toBe(15)
+  expect(hitX([0, 10], [50, 60], 75)).toBe(undefined)
+  expect(hitX([0, 10, 20], [50, 100, 100])).toBe(10)
+})
+
+
+test('default settings: the pane opens on 5-hour and carries the settings caption', async ($, on) => {
+  mock.store(on)
+  mock.clock(on, { now: RESET_A - 2 * HOUR })
+  on('command.register', () => ({ value: { command: 'usage-forecast' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 200000 },
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: 20, resetsAt: iso(RESET_A) },
+        { kind: 'seven_day', percentUsed: 33, resetsAt: iso(RESET_A + 3 * DAY) },
+      ],
+    },
+  }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^20%$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^33%$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Settings: \/config/ })).toBeDefined()
+  // control for the "off" test below: by default the same fixture draws all of it
+  const svg = (await ui.find({ type: 'Svg' })) as { props?: { source?: string; alt?: string } } | undefined
+  expect(svg).toBeDefined()
+  expect(svg?.props?.source).toMatch(/>prediction</)
+  expect(svg?.props?.source).toMatch(/>previous windows</)
+  expect(svg?.props?.alt).toMatch(/previous windows, with a shaded/)
+  expect(await ui.find({ type: 'Text', text: /^Earlier windows$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('defaultWindow 7-day: the pane opens on the 7-day window', { options: { defaultWindow: '7-day' } }, async ($, on) => {
+  mock.store(on)
+  mock.clock(on, { now: RESET_A - 2 * HOUR })
+  on('command.register', () => ({ value: { command: 'usage-forecast' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 200000 },
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: 20, resetsAt: iso(RESET_A) },
+        { kind: 'seven_day', percentUsed: 33, resetsAt: iso(RESET_A + 3 * DAY) },
+      ],
+    },
+  }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^33%$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^20%$/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('showPrediction and showEarlier off: the pane hides them', { options: { showPrediction: false, showEarlier: false } }, async ($, on) => {
+  mock.store(on)
+  mock.clock(on, { now: RESET_A - 2 * HOUR })
+  on('command.register', () => ({ value: { command: 'usage-forecast' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 200000 },
+      rateLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: iso(RESET_A) }],
+    },
+  }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const svg = (await ui.find({ type: 'Svg' })) as { props?: { source?: string; alt?: string } } | undefined
+  expect(svg).toBeDefined()
+  expect(typeof svg?.props?.source).toBe('string')
+  expect(svg?.props?.source).not.toMatch(/>prediction</)
+  expect(svg?.props?.source).not.toMatch(/>previous windows</)
+  expect(svg?.props?.alt).toMatch(/^Line chart of 5-hour usage percent/)
+  expect(svg?.props?.alt).not.toMatch(/shaded|previous windows/)
+  expect(await ui.find({ type: 'Text', text: /^Earlier windows$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Prediction$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('settings never reach the store: only w: keys after a session', { options: { showButton: false, defaultWindow: '7-day', showPrediction: false, showEarlier: false, warnAt: 80 } }, async ($, on) => {
+  // an in-memory store, kept here so the test can read its keys
+  const mem = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: structuredClone(mem.get(e.key)) }))
+  on('store.set', (_, e) => {
+    mem.set(e.key, structuredClone(e.value))
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    mem.delete(e.key)
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...mem.keys()] }))
+  mock.clock(on, { now: RESET_A - 2 * HOUR })
+  on('command.register', () => ({ value: { command: 'usage-forecast' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 200000 },
+      rateLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt: iso(RESET_A) }],
+    },
+  }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.unmount()
+  const keys = [...mem.keys()]
+  expect(keys.length).toBeGreaterThan(0)
+  expect(keys.every(k => k.startsWith('w:'))).toBe(true)
 })

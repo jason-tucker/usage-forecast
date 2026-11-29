@@ -2,9 +2,9 @@
 
 Formerly usage-graph.
 
-## Install
+Records your account's rate-limit usage over time and graphs the current reset window against earlier ones, with a prediction of where it will end, from your recent usage rate, blended with earlier windows when 2 or more cover this point. Works the same for the 5-hour and the 7-day window.
 
-The repo is private, so you need read access first: ask Jason to invite your GitHub account. Git must be able to clone it with your credentials (credential manager, `gh auth login` or SSH).
+## Install
 
 ```
 claude plugin marketplace add jason-tucker/usage-forecast
@@ -17,9 +17,7 @@ Or in one step (Claude Code 2.1.275 or later), also from inside the app:
 /plugin install usage-forecast --marketplace jason-tucker/usage-forecast
 ```
 
-Reload plugins or restart Claude Code after installing. Installs come from the repo's main branch, so a change is available only once it is merged there.
-
-Records your account's rate-limit usage over time and graphs the current reset window against earlier ones, with a prediction of where it will end, from your recent usage rate, blended with earlier windows when 2 or more cover this point. Works the same for the 5-hour and the 7-day window.
+Restart Claude Code after installing. Installs come from the repo's main branch, so a change is available only once it is merged there.
 
 - Samples are taken when a session starts, if the window has no reading yet (the reading a session starts with may be cached and stale), and whenever a rate-limit window moves a whole point (`session.measure`).
 - They are kept in the mod's own store, one key per session per window while the window runs, so sessions running at once never overwrite each other. When a window has reset it is folded into one key of about 60 samples. The newest 100 five-hour and 52 seven-day windows (about a year) are kept: about 0.3 MB of the 4 MiB store, plus the live keys. A window that peaked at 0% is not counted toward those numbers, is left out of the chart, pace and prediction, and is deleted once it has ended.
@@ -33,3 +31,15 @@ Records your account's rate-limit usage over time and graphs the current reset w
   - **Earlier windows**: a table of up to 5 rows with end date (the real end for a window that a reset ended early), final and peak percentage.
 - Rate-limit windows are only reported on a Claude subscription, after a session's first response. Off a subscription the pane says so.
 - No network access and no files outside the mod's store.
+
+## Settings
+
+Set these in `/config` (rows named `usage-forecast.<field>`), with `claude plugin configure usage-forecast`, or at install time with `--config key=value`. A change reloads the plugin.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `showButton` | `true` | Show or hide a Usage button in the session footer. Declared now; the button itself arrives in a later release. |
+| `defaultWindow` | `5-hour` | The window the pane opens on, `5-hour` or `7-day`. A pick made in the pane wins for the rest of the session. |
+| `showPrediction` | `true` | `false` leaves the shaded band, centre line, limit marker and legend entry off the chart. The Prediction, Rate and Linear rows stay. |
+| `showEarlier` | `true` | `false` leaves the faint earlier-window lines, the last-window dot and label and the Earlier windows table out. Pace and the prediction still use earlier windows. |
+| `warnAt` | `100` | The Warning row shows when the predicted usage reaches this percentage before the reset (50 to 100; other values are clamped, non-numbers give 100). Below 100 it reads, for example, "Over 90% before reset", with when the centre crosses that level; if the limit itself would be hit it still says so. |

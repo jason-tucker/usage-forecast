@@ -116,7 +116,13 @@ const textOf = (l: Label) =>
   `<text x="${num(l.x)}" y="${num(l.y)}" text-anchor="${l.anchor}" fill="${GRID}">${l.text}</text>`
 
 // Undefined when the markup would pass the engine's limit.
-export function chartSvg(a: Analysis): string | undefined {
+// `cone: false` leaves out the prediction; `earlier: false` the earlier windows.
+export function chartSvg(
+  a: Analysis,
+  opts: { cone?: boolean; earlier?: boolean } = {},
+): string | undefined {
+  const showCone = opts.cone !== false
+  const showEarlier = opts.earlier !== false
   const lenMs = a.lenMs
   const px = (x: number) => L + (x / lenMs) * (W - L - R)
   const py = (p: number) => T + (1 - Math.min(100, Math.max(0, p)) / 100) * (H - T - B)
@@ -146,7 +152,7 @@ export function chartSvg(a: Analysis): string | undefined {
   const endOf = (p: Analysis['previous'][number]) =>
     p.endedAt === undefined ? lenMs : Math.min(lenMs, Math.max(0, p.endedAt - (p.w.resets - lenMs)))
   // Previous windows, oldest drawn first so the newest sits above, fading with age.
-  const prev = a.previous.slice(0, CHART_PREVIOUS)
+  const prev = showEarlier ? a.previous.slice(0, CHART_PREVIOUS) : []
   for (let i = prev.length - 1; i >= 0; i--) {
     const p = prev[i]!
     const opacity = 0.7 - i * 0.14
@@ -172,7 +178,7 @@ export function chartSvg(a: Analysis): string | undefined {
   const cur = a.current
   // Prediction: shaded band, thin edges and a dashed centre from now to the
   // reset. A cone with a single x (nothing left to predict) draws nothing.
-  const c = cur && cur.points.length > 0 && a.cone && a.cone.xs.length > 1 ? a.cone : undefined
+  const c = cur && cur.points.length > 0 && showCone && a.cone && a.cone.xs.length > 1 ? a.cone : undefined
   if (c) {
     const line = (v: number[]) => c.xs.map((x, i) => `${num(px(x))} ${num(py(v[i]!))}`)
     const top = line(c.hi)
@@ -275,9 +281,13 @@ export function chartSvg(a: Analysis): string | undefined {
   parts.push(
     `<line x1="${L}" x2="${L + 18}" y1="10" y2="10" stroke="${CURRENT}" stroke-width="3"/>`,
     `<text x="${L + 24}" y="14" fill="${GRID}">current</text>`,
-    `<line x1="${L + 82}" x2="${L + 100}" y1="10" y2="10" stroke="${PREV}" stroke-width="1.5"/>`,
-    `<text x="${L + 106}" y="14" fill="${GRID}">previous windows</text>`,
   )
+  if (showEarlier) {
+    parts.push(
+      `<line x1="${L + 82}" x2="${L + 100}" y1="10" y2="10" stroke="${PREV}" stroke-width="1.5"/>`,
+      `<text x="${L + 106}" y="14" fill="${GRID}">previous windows</text>`,
+    )
+  }
   if (c) {
     parts.push(
       `<rect x="${L + 206}" y="5" width="18" height="10" fill="${CURRENT}" fill-opacity="0.13"/>`,

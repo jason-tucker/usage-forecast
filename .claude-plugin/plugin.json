@@ -1,9 +1,42 @@
 {
   "name": "usage-forecast",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Records the account's rate-limit usage over time and forecasts where the current reset window will end from recent usage and earlier windows.",
   "types": "./types/index.d.ts",
   "author": {
     "name": "Local mod"
+  },
+  "userConfig": {
+    "showButton": {
+      "type": "boolean",
+      "title": "Show the Usage button",
+      "description": "Show a Usage button in the session footer that opens the pane (coming in a later release). Takes effect after the plugin reloads.",
+      "default": true
+    },
+    "defaultWindow": {
+      "type": "string",
+      "title": "Window shown first",
+      "description": "The window the Usage pane opens on in each session: 5-hour or 7-day. A pick made in the pane wins for the rest of the session.",
+      "options": ["5-hour", "7-day"],
+      "default": "5-hour"
+    },
+    "showPrediction": {
+      "type": "boolean",
+      "title": "Show the prediction cone",
+      "description": "Draw the shaded prediction band, its centre line and the limit marker on the chart. The Prediction, Rate and Linear rows stay.",
+      "default": true
+    },
+    "showEarlier": {
+      "type": "boolean",
+      "title": "Show earlier windows",
+      "description": "Draw the faint lines of earlier windows on the chart and list them under Earlier windows. Pace and the prediction still use them.",
+      "default": true
+    },
+    "warnAt": {
+      "type": "number",
+      "title": "Warn at (percent)",
+      "description": "Show the Warning row when the predicted usage reaches this percentage before the reset. 50 to 100; 100 warns only when the limit would be hit.",
+      "default": 100
+    }
   }
 }
