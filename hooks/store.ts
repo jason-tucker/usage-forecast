@@ -43,6 +43,9 @@ export function recordSamples(
   limits: readonly RateLimitLike[],
   now: number,
   sid: string,
+  // A reading the session had cached before it started (session.start): only
+  // kept as the first reading of a window still running.
+  opts: { cached?: boolean } = {},
 ): Promise<void> {
   const run = chain.then(async () => {
     let isNew = false
@@ -64,6 +67,7 @@ export function recordSamples(
       } else {
         resets = snapReset(resets, own)
       }
+      if (opts.cached && (resets <= now || own.includes(resets))) continue
       const key = keyFor(rl.kind, resets, sid)
       const held = await $.store.get(key)
       const prior = isStored(held) ? held.s : []

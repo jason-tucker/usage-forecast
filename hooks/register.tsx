@@ -40,7 +40,7 @@ export const register: Register = on => {
     const started = await next(e)
     try {
       const usage = await $.session.usage()
-      await recordSamples($, usage.rateLimits, await $.clock.now(), SID)
+      await recordSamples($, usage.rateLimits, await $.clock.now(), SID, { cached: true })
       await update($, revAtom, n => n + 1)
     } catch {
       // Sampling is best effort and never blocks the session.

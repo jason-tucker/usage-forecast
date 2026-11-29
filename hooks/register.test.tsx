@@ -7,6 +7,7 @@ import {
   analyze,
   buildCone,
   consumption,
+  currentPct,
   forecast,
   recentRates,
   downsample,
@@ -1292,4 +1293,65 @@ test('chart: no hit draws the cone without a marker; a one-x cone draws no line'
   expect(s).not.toMatch(/<path[^>]*stroke-dasharray/)
   expect(s).not.toMatch(/fill-opacity="0.13"/)
   expect(s).not.toMatch(/>prediction</)
+})
+
+test('cached readings at a restart: no false reset, and the level ignores them', () => {
+  const len = 7 * DAY
+  const s = 1 / 86400
+  // a restart at 2.8 d: sessions report cached 18, 30, 2, 44, 15 among the real 47
+  const cluster = [18, 47, 30, 2, 44, 15, 47].map((p, i) => day(2.8 + i * s, p))
+  const live = [...JASON, ...cluster, day(2.81, 48), day(2.83, 49)]
+  expect(near(consumption(live, len).at(-1)!.pct, 80)).toBe(true)
+  expect(currentPct(live, len)).toBe(49)
+  // read mid-restart, ending at the cached 2 or the cached 15: still 78, at 47
+  for (const k of [15, 17]) {
+    const part = live.slice(0, k)
+    expect(near(consumption(part, len).at(-1)!.pct, 78)).toBe(true)
+    expect(currentPct(part, len)).toBe(47)
+  }
+  const r = recentRates(consumption(live, len), 2.9 * DAY, 'seven_day')!
+  expect(near(r.lo * DAY, 80 / 2.9)).toBe(true)
+  expect(near(r.mid * DAY, 56)).toBe(true)
+  expect(near(r.hi * DAY, 70)).toBe(true)
+})
+
+test('a cached high after a reset, and a reset followed by a long gap', () => {
+  const len = 7 * DAY
+  const at = (list: [number, number][]) => list.map(([mn, pct]) => ({ x: 2 * DAY + mn * 60_000, pct }))
+  // 40, a reset to 0, a cached 30, then 5 three hours later: 40 + 5
+  expect(near(consumption(at([[0, 40], [5, 0], [10, 30], [180, 5]]), len).at(-1)!.pct, 45)).toBe(true)
+  // 40, a reset to 0, then 45 a day later: 40 + 45
+  expect(near(consumption(at([[0, 40], [5, 0], [1445, 45]]), len).at(-1)!.pct, 85)).toBe(true)
+  // 45 within 16.8 h of the 0: the 0 was a cached low
+  expect(near(consumption(at([[0, 40], [5, 0], [965, 45]]), len).at(-1)!.pct, 45)).toBe(true)
+})
+
+test('a cached reading as the latest one: the current level ignores it', () => {
+  const len = 7 * DAY
+  const start = RESET_B - len
+  const at = (list: [number, number][]) =>
+    list.map(([mn, pct]) => [start + 2 * DAY + mn * 60_000, pct] as [number, number])
+  for (const tail of [15, 2]) {
+    const a = analyze(
+      groupWindows([stored('seven_day', RESET_B, at([[0, 60], [30, 61], [60, tail]]))], 'seven_day'),
+      'seven_day',
+      start + 3 * DAY,
+    )!
+    expect(a.current!.pct).toBe(61)
+    expect(near(valueAt(consumption(a.current!.points, len), a.current!.elapsed)!, 61)).toBe(true)
+    expect(paneFacts(a).current!.pct).toBe('61%')
+    expect(a.cone!.mean[0]).toBe(61)
+  }
+})
+
+test('a cached start reading is only kept as the first of a running window', async () => {
+  const $ = fake()
+  const now = RESET_A - 2 * HOUR
+  const lim = (pct: number, r = RESET_A) => [{ kind: 'five_hour', percentUsed: pct, resetsAt: iso(r) }]
+  await recordSamples($, lim(12), now, 'sa', { cached: true }) // empty store: kept
+  await recordSamples($, lim(3), now + 1000, 'sb', { cached: true }) // the window has readings: skipped
+  await recordSamples($, lim(13), now + 2000, 'sb') // a measure: kept
+  await recordSamples($, lim(9, RESET_A - 5 * HOUR), now + 3000, 'sc', { cached: true }) // an ended window: skipped
+  const all = await loadAll($)
+  expect(all.flatMap(w => w.s.map(x => x.pct)).sort((a, b) => a - b)).toEqual([12, 13])
 })
