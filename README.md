@@ -2,6 +2,23 @@
 
 Formerly usage-graph.
 
+## Install
+
+The repo is private, so you need read access first: ask Jason to invite your GitHub account. Git must be able to clone it with your credentials (credential manager, `gh auth login` or SSH).
+
+```
+claude plugin marketplace add jason-tucker/usage-forecast
+claude plugin install usage-forecast@usage-forecast-github
+```
+
+Or in one step (Claude Code 2.1.275 or later), also from inside the app:
+
+```
+/plugin install usage-forecast --marketplace jason-tucker/usage-forecast
+```
+
+Reload plugins or restart Claude Code after installing. Installs come from the repo's main branch, so a change is available only once it is merged there.
+
 Records your account's rate-limit usage over time and graphs the current reset window against earlier ones, with a prediction of where it will end, from your recent usage rate, blended with earlier windows when 2 or more cover this point. Works the same for the 5-hour and the 7-day window.
 
 - Samples are taken when a session starts, if the window has no reading yet (the reading a session starts with may be cached and stale), and whenever a rate-limit window moves a whole point (`session.measure`).
